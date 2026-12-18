@@ -663,10 +663,10 @@ pub(crate) async fn next_chunk(body: &mut Incoming) -> Result<Option<Bytes>, S3E
             None => return Ok(None),
             Some(Err(_)) => return Err(S3Error::incomplete_body()),
             Some(Ok(f)) => {
-                if let Ok(data) = f.into_data() {
-                    if !data.is_empty() {
-                        return Ok(Some(data));
-                    }
+                if let Ok(data) = f.into_data()
+                    && !data.is_empty()
+                {
+                    return Ok(Some(data));
                 }
             }
         }
@@ -789,14 +789,14 @@ async fn receive(
     if let Some(d) = &decoder {
         d.finish()?;
     }
-    if let (Payload::Sha256(expected), Some(s)) = (&auth.payload, sha) {
-        if s.finalize().as_slice() != expected {
-            return Err(S3Error::new(
-                StatusCode::BAD_REQUEST,
-                "XAmzContentSHA256Mismatch",
-                "The provided 'x-amz-content-sha256' header does not match what was computed.",
-            ));
-        }
+    if let (Payload::Sha256(expected), Some(s)) = (&auth.payload, sha)
+        && s.finalize().as_slice() != expected
+    {
+        return Err(S3Error::new(
+            StatusCode::BAD_REQUEST,
+            "XAmzContentSHA256Mismatch",
+            "The provided 'x-amz-content-sha256' header does not match what was computed.",
+        ));
     }
     let mut verified = None;
     if let (Some((alg, expected)), Some(s)) = (checksum, sum) {

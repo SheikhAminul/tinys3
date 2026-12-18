@@ -2,7 +2,7 @@
 name = "fillstore"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.90"
 description = "A tiny, hardened S3-compatible object storage server that fills capped nodes in order"
 license = "MIT OR Apache-2.0"
 readme = "README.md"

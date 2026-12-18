@@ -337,7 +337,7 @@ mod robustness {
                     input[i] = CHUNK_ALPHABET[(rng.next() % CHUNK_ALPHABET.len() as u64) as usize];
                 }
             }
-            let trailer = rng.next() % 2 == 0;
+            let trailer = rng.next().is_multiple_of(2);
             let mut d = crate::chunked::ChunkDecoder::new(None, trailer, 64);
             let mut out = Vec::new();
             let mut ok = true;

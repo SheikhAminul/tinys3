@@ -528,6 +528,23 @@ impl Gateway {
         } else {
             read_small(&mut body, body_too_large).await?
         };
+        // Delete nowhere unless every node answers first. Otherwise a node that is down keeps an old copy that
+        // reads would serve again once it's back, even one an acknowledged overwrite had replaced.
+        let bucket_path = format!("/{}", a.bucket);
+        let alive = join_all(self.nodes.iter().map(|n| self.call(n, Method::HEAD, &bucket_path, "", None))).await;
+        for (n, r) in self.nodes.iter().zip(alive) {
+            match r {
+                Ok(ans) if ans.status.is_success() => {}
+                Ok(ans) => {
+                    n.warn(&format!("answered {} before a delete", ans.status));
+                    return Err(slow_down());
+                }
+                Err(e) => {
+                    n.warn(&e);
+                    return Err(slow_down());
+                }
+            }
+        }
         let out = Outgoing::new(parts);
         let answers = join_all(self.nodes.iter().map(|n| {
             let req = out.request(ReqBody::full(data.clone()));
