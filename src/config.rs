@@ -39,6 +39,12 @@ pub struct Config {
     pub index_cache: usize,
     /// Log one line per request to stderr.
     pub access_log: bool,
+    /// This node's name in a gateway's list; it prefixes upload ids so the gateway can route parts.
+    pub node_id: Option<String>,
+    /// The most unfinished multipart uploads this node keeps at once.
+    pub max_uploads: usize,
+    /// Unfinished multipart uploads older than this are removed, in milliseconds.
+    pub upload_expiry_ms: i64,
     pub buckets: Vec<String>,
     pub keys: HashMap<String, Key>,
 }
@@ -59,6 +65,12 @@ struct RawConfig {
     index_cache: Option<String>,
     #[serde(default)]
     access_log: bool,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    max_uploads: Option<usize>,
+    #[serde(default)]
+    upload_expiry_days: Option<u32>,
     buckets: Vec<String>,
     keys: Vec<RawKey>,
 }
@@ -110,6 +122,16 @@ impl Config {
         if max_connections == 0 || max_object_size == 0 || capacity == 0 {
             return Err("config: capacity, max_object_size and max_connections must be above zero".into());
         }
+        if let Some(id) = &raw.node_id
+            && (!(1..=16).contains(&id.len()) || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+        {
+            return Err(format!("config: node_id `{id}` must be 1 to 16 letters, digits or hyphens"));
+        }
+        let max_uploads = raw.max_uploads.unwrap_or(1000);
+        let expiry_days = raw.upload_expiry_days.unwrap_or(7);
+        if max_uploads == 0 || expiry_days == 0 {
+            return Err("config: max_uploads and upload_expiry_days must be above zero".into());
+        }
         if raw.buckets.is_empty() {
             return Err("config: list at least one bucket".into());
         }
@@ -157,6 +179,9 @@ impl Config {
             max_connections,
             index_cache,
             access_log: raw.access_log,
+            node_id: raw.node_id,
+            max_uploads,
+            upload_expiry_ms: expiry_days as i64 * 86_400_000,
             buckets: raw.buckets,
             keys,
         })

@@ -155,6 +155,17 @@ l = s3.list_objects_v2(Bucket=B, Prefix="sp ace", EncodingType="url")
 check("url encoding", urllib.parse.unquote(l["Contents"][0]["Key"]) == "sp ace+plus%25" and "%20" in l["Contents"][0]["Key"], l["Contents"])
 check("max-keys 0", s3.list_objects_v2(Bucket=B, MaxKeys=0)["KeyCount"] == 0)
 check("bad token", code(lambda: s3.list_objects_v2(Bucket=B, ContinuationToken="!!!"))[1] == 400)
+seen, token = [], None
+while True:
+    kw = {"ContinuationToken": token} if token else {}
+    l = s3.list_objects_v2(Bucket=B, Prefix="list/", Delimiter="/", MaxKeys=1, **kw)
+    seen += [p["Prefix"] for p in l.get("CommonPrefixes", [])] + [o["Key"] for o in l.get("Contents", [])]
+    if not l["IsTruncated"]:
+        break
+    token = l["NextContinuationToken"]
+check("prefix paging has no repeats", seen == ["list/d0/", "list/d1/", "list/d2/"], seen)
+pages = list(s3.get_paginator("list_objects").paginate(Bucket=B, Prefix="list/", Delimiter="/", PaginationConfig={"PageSize": 1}))
+check("v1 prefix paging", [p["Prefix"] for pg in pages for p in pg.get("CommonPrefixes", [])] == ["list/d0/", "list/d1/", "list/d2/"])
 
 # --- delete objects -----------------------------------------------------------
 r = s3.delete_objects(Bucket=B, Delete={"Objects": [{"Key": f"list/d0/f{i:02}"} for i in range(0, 25, 3)] + [{"Key": "absent"}]})
@@ -251,7 +262,7 @@ check("presigned too long", http.request("GET", url).status in (400, 403))
 # --- unsupported things are refused, not ignored ------------------------------
 check("acl refused", code(lambda: s3.get_object_acl(Bucket=B, Key="t/one.bin"))[1] == 501)
 check("tagging refused", code(lambda: s3.put_object_tagging(Bucket=B, Key="t/one.bin", Tagging={"TagSet": []}))[1] == 501)
-check("multipart refused", code(lambda: s3.create_multipart_upload(Bucket=B, Key="mp"))[1] == 501)
+check("part get refused", code(lambda: s3.get_object(Bucket=B, Key="t/one.bin", PartNumber=1))[1] == 501)
 check("copy refused", code(lambda: s3.copy_object(Bucket=B, Key="c", CopySource=f"{B}/t/one.bin"))[1] == 501)
 check("create bucket refused", code(lambda: s3.create_bucket(Bucket="newone"))[1] == 403)
 check("head bucket", s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPStatusCode"] == 200)
@@ -345,6 +356,114 @@ check("signed chunk tampered", r.status in (400, 403), r.status)
 r = signed_chunked_put("t/signed-bad", blob, trailer=True, corrupt=-10)
 check("signed trailer tampered", r.status in (400, 403), r.status)
 check("tampered chunks not stored", code(lambda: s3.head_object(Bucket=B, Key="t/signed-bad")) == ("404", 404))
+
+
+# --- multipart uploads ---------------------------------------------------------
+import base64, json, subprocess, tempfile, zlib
+from boto3.s3.transfer import TransferConfig
+
+MB = 1024 * 1024
+big = os.urandom(12 * MB + 333)
+s3.upload_fileobj(io.BytesIO(big), B, "mp/managed.bin", Config=TransferConfig(multipart_threshold=5 * MB, multipart_chunksize=5 * MB, max_concurrency=3))
+h = s3.head_object(Bucket=B, Key="mp/managed.bin")
+check("managed multipart etag", h["ETag"].endswith('-3"') and h["ContentLength"] == len(big), h["ETag"])
+check("managed multipart body", s3.get_object(Bucket=B, Key="mp/managed.bin")["Body"].read() == big)
+md5s = b"".join(hashlib.md5(big[i:i + 5 * MB]).digest() for i in range(0, len(big), 5 * MB))
+check("multipart etag value", h["ETag"] == '"%s-3"' % hashlib.md5(md5s).hexdigest())
+r = s3.get_object(Bucket=B, Key="mp/managed.bin", Range="bytes=5242870-5242890")
+check("range across parts", r["Body"].read() == big[5242870:5242891])
+s3.delete_object(Bucket=B, Key="mp/managed.bin")
+
+# Composite CRC32: the checksum of the parts' checksums, shown as value-N.
+p1, p2 = os.urandom(5 * MB), os.urandom(1000)
+u = s3.create_multipart_upload(Bucket=B, Key="mp/crc", ChecksumAlgorithm="CRC32", ContentType="video/mp4", Metadata={"k": "v"})
+uid = u["UploadId"]
+check("create echoes algorithm", u.get("ChecksumAlgorithm") == "CRC32", u)
+e1 = s3.upload_part(Bucket=B, Key="mp/crc", UploadId=uid, PartNumber=1, Body=p1, ChecksumAlgorithm="CRC32")
+e2 = s3.upload_part(Bucket=B, Key="mp/crc", UploadId=uid, PartNumber=2, Body=p2, ChecksumAlgorithm="CRC32")
+crc = lambda b: zlib.crc32(b).to_bytes(4, "big")
+check("part checksum", e1["ChecksumCRC32"] == base64.b64encode(crc(p1)).decode())
+lp = s3.list_parts(Bucket=B, Key="mp/crc", UploadId=uid)
+check("list parts", [(p["PartNumber"], p["Size"]) for p in lp["Parts"]] == [(1, len(p1)), (2, len(p2))], lp)
+lp = s3.list_parts(Bucket=B, Key="mp/crc", UploadId=uid, MaxParts=1)
+check("list parts paging", lp["IsTruncated"] and lp["NextPartNumberMarker"] == 1)
+lu = s3.list_multipart_uploads(Bucket=B, Prefix="mp/")
+check("list uploads", [x["UploadId"] for x in lu.get("Uploads", [])] == [uid], lu)
+check("read-only can't see uploads", code(lambda: ro.list_multipart_uploads(Bucket=B))[1] == 403)
+check("read-only can't upload parts", code(lambda: ro.upload_part(Bucket=B, Key="mp/crc", UploadId=uid, PartNumber=3, Body=b"x"))[1] == 403)
+check("part to other key", code(lambda: s3.upload_part(Bucket=B, Key="mp/other", UploadId=uid, PartNumber=3, Body=b"x"))[0] == "NoSuchUpload")
+check("part number 0", code(lambda: s3.upload_part(Bucket=B, Key="mp/crc", UploadId=uid, PartNumber=0, Body=b"x"))[1] == 400)
+check("part number 10001", code(lambda: s3.upload_part(Bucket=B, Key="mp/crc", UploadId=uid, PartNumber=10001, Body=b"x"))[1] == 400)
+check("bad upload id", code(lambda: s3.upload_part(Bucket=B, Key="mp/crc", UploadId="../../etc", PartNumber=1, Body=b"x"))[0] == "NoSuchUpload")
+parts = [{"PartNumber": 1, "ETag": e1["ETag"], "ChecksumCRC32": e1["ChecksumCRC32"]}, {"PartNumber": 2, "ETag": e2["ETag"], "ChecksumCRC32": e2["ChecksumCRC32"]}]
+bad = [dict(parts[0], ETag='"00000000000000000000000000000000"'), parts[1]]
+check("wrong etag", code(lambda: s3.complete_multipart_upload(Bucket=B, Key="mp/crc", UploadId=uid, MultipartUpload={"Parts": bad}))[0] == "InvalidPart")
+check("wrong order", code(lambda: s3.complete_multipart_upload(Bucket=B, Key="mp/crc", UploadId=uid, MultipartUpload={"Parts": parts[::-1]}))[0] == "InvalidPartOrder")
+c = s3.complete_multipart_upload(Bucket=B, Key="mp/crc", UploadId=uid, MultipartUpload={"Parts": parts})
+want = base64.b64encode(crc(crc(p1) + crc(p2))).decode() + "-2"
+check("composite checksum", c.get("ChecksumCRC32") == want, (c.get("ChecksumCRC32"), want))
+g = s3.get_object(Bucket=B, Key="mp/crc", ChecksumMode="ENABLED")
+check("composite on read", g.get("ChecksumCRC32") == want and g["Body"].read() == p1 + p2 and g["ContentType"] == "video/mp4" and g["Metadata"] == {"k": "v"})
+check("completed upload is gone", code(lambda: s3.list_parts(Bucket=B, Key="mp/crc", UploadId=uid))[0] == "NoSuchUpload")
+s3.delete_object(Bucket=B, Key="mp/crc")
+
+# Full-object CRC32C: the checksum of the whole object, checked against the client's value.
+u = s3.create_multipart_upload(Bucket=B, Key="mp/full", ChecksumAlgorithm="CRC32C", ChecksumType="FULL_OBJECT")
+uid = u["UploadId"]
+q1 = s3.upload_part(Bucket=B, Key="mp/full", UploadId=uid, PartNumber=1, Body=p1, ChecksumAlgorithm="CRC32C")
+q2 = s3.upload_part(Bucket=B, Key="mp/full", UploadId=uid, PartNumber=2, Body=p2, ChecksumAlgorithm="CRC32C")
+from awscrt import checksums as crt
+full = base64.b64encode(crt.crc32c(p1 + p2).to_bytes(4, "big")).decode()
+fparts = [{"PartNumber": 1, "ETag": q1["ETag"]}, {"PartNumber": 2, "ETag": q2["ETag"]}]
+e = code(lambda: s3.complete_multipart_upload(Bucket=B, Key="mp/full", UploadId=uid, MultipartUpload={"Parts": fparts}, ChecksumCRC32C="AAAAAA==", ChecksumType="FULL_OBJECT"))
+check("wrong full checksum refused", e and e[0] == "BadDigest", e)
+check("refused complete stores nothing", code(lambda: s3.head_object(Bucket=B, Key="mp/full")) == ("404", 404))
+c = s3.complete_multipart_upload(Bucket=B, Key="mp/full", UploadId=uid, MultipartUpload={"Parts": fparts}, ChecksumCRC32C=full, ChecksumType="FULL_OBJECT")
+check("full-object checksum", c.get("ChecksumCRC32C") == full, c)
+s3.delete_object(Bucket=B, Key="mp/full")
+
+# Small parts, abort, and an upload that reuses its space.
+u = s3.create_multipart_upload(Bucket=B, Key="mp/small")["UploadId"]
+a = s3.upload_part(Bucket=B, Key="mp/small", UploadId=u, PartNumber=1, Body=b"a" * 10)
+b2 = s3.upload_part(Bucket=B, Key="mp/small", UploadId=u, PartNumber=2, Body=b"b" * 10)
+e = code(lambda: s3.complete_multipart_upload(Bucket=B, Key="mp/small", UploadId=u, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": a["ETag"]}, {"PartNumber": 2, "ETag": b2["ETag"]}]}))
+check("small part refused", e and e[0] == "EntityTooSmall", e)
+one = s3.complete_multipart_upload(Bucket=B, Key="mp/small", UploadId=u, MultipartUpload={"Parts": [{"PartNumber": 2, "ETag": b2["ETag"]}]})
+check("single small part completes", s3.get_object(Bucket=B, Key="mp/small")["Body"].read() == b"b" * 10)
+s3.delete_object(Bucket=B, Key="mp/small")
+used0 = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-used"])
+u = s3.create_multipart_upload(Bucket=B, Key="mp/abort")["UploadId"]
+s3.upload_part(Bucket=B, Key="mp/abort", UploadId=u, PartNumber=1, Body=b"z" * 1000)
+used1 = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-used"])
+s3.abort_multipart_upload(Bucket=B, Key="mp/abort", UploadId=u)
+used2 = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-used"])
+check("parts count toward usage", used1 == used0 + 1000 and used2 == used0, (used0, used1, used2))
+check("aborted upload is gone", code(lambda: s3.upload_part(Bucket=B, Key="mp/abort", UploadId=u, PartNumber=1, Body=b"x"))[0] == "NoSuchUpload")
+
+# A presigned UploadPart link, as browsers use for direct uploads.
+u = s3.create_multipart_upload(Bucket=B, Key="mp/presigned")["UploadId"]
+url = s3.generate_presigned_url("upload_part", Params={"Bucket": B, "Key": "mp/presigned", "UploadId": u, "PartNumber": 1}, ExpiresIn=60)
+r = http.request("PUT", url, body=b"browser part")
+check("presigned part", r.status == 200, r.data)
+lurl = s3.generate_presigned_url("list_parts", Params={"Bucket": B, "Key": "mp/presigned", "UploadId": u}, ExpiresIn=60)
+check("presigned list parts refused", http.request("GET", lurl).status == 403)
+s3.abort_multipart_upload(Bucket=B, Key="mp/presigned", UploadId=u)
+
+# The AWS CLI switches to multipart above 8 MB.
+with tempfile.TemporaryDirectory() as d:
+    src, dst = os.path.join(d, "in.bin"), os.path.join(d, "out.bin")
+    payload = os.urandom(20 * MB)
+    open(src, "wb").write(payload)
+    env = dict(os.environ, AWS_ACCESS_KEY_ID=RW[0], AWS_SECRET_ACCESS_KEY=RW[1], AWS_DEFAULT_REGION="us-east-1")
+    aws = os.path.join(os.path.dirname(sys.executable), "aws")
+    run = lambda *a: subprocess.run([aws, "--endpoint-url", EP, "s3", *a], env=env, capture_output=True, text=True)
+    r = run("cp", src, f"s3://{B}/mp/cli.bin")
+    check("aws cli multipart upload", r.returncode == 0, r.stderr)
+    r = run("cp", f"s3://{B}/mp/cli.bin", dst)
+    check("aws cli download", r.returncode == 0 and open(dst, "rb").read() == payload, r.stderr)
+    check("aws cli used multipart", s3.head_object(Bucket=B, Key="mp/cli.bin")["ETag"].endswith('-3"'))
+    s3.delete_object(Bucket=B, Key="mp/cli.bin")
+check("no uploads left", not s3.list_multipart_uploads(Bucket=B).get("Uploads"))
 
 # --- capacity: a full node refuses before reading the body ---------------------
 used = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-used"])

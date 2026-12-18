@@ -7,6 +7,7 @@ mod checksum;
 mod chunked;
 mod config;
 mod error;
+mod multipart;
 mod s3;
 mod store;
 mod util;
@@ -76,7 +77,14 @@ fn serve(path: PathBuf) -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
-    let store = match store::Store::open(&config.data_dir, config.capacity, config.min_free, config.index_cache) {
+    let opts = store::Options {
+        capacity: config.capacity,
+        min_free: config.min_free,
+        index_cache: config.index_cache,
+        max_uploads: config.max_uploads,
+        upload_expiry_ms: config.upload_expiry_ms,
+    };
+    let store = match store::Store::open(&config.data_dir, opts) {
         Ok(s) => s,
         Err(e) => return fail(&e),
     };
@@ -90,7 +98,7 @@ fn serve(path: PathBuf) -> ExitCode {
     let code = rt.block_on(run(app));
     drop(rt);
     if code == ExitCode::SUCCESS {
-        store.mark_clean();
+        store.close();
     }
     code
 }
@@ -228,10 +236,14 @@ mod robustness {
     #[test]
     fn parsers_never_panic() {
         let mut rng = Rng(42);
-        let xml_alphabet = b"<>/&;#x0123456789DeleteObjectKeyQuiet!-[]CDATA \"'=?";
+        let xml_alphabet = b"<>/&;#x0123456789DeleteObjectKeyQuietPartNumberETagChecksumCRC!-[]CDATA \"'=?";
         for _ in 0..20_000 {
             let n = (rng.next() % 120) as usize;
-            let _ = crate::s3::parse_delete_for_tests(&rng.bytes(n, xml_alphabet));
+            let xml = rng.bytes(n, xml_alphabet);
+            let _ = crate::s3::parse_delete_for_tests(&xml);
+            let _ = crate::s3::parse_complete_for_tests(&xml);
+            let _ = crate::multipart::PartInfo::decode(&xml);
+            let _ = crate::multipart::UploadInfo::decode(&xml);
             let raw = rng.bytes(n, b"%0123456789abcdefABCDEFgz+/ \xc3\xa9");
             if let Ok(s) = std::str::from_utf8(&raw) {
                 let _ = crate::util::uri_decode(s);

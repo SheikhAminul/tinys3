@@ -2,6 +2,7 @@
 // Usage: node tests/js_compat.mjs http://127.0.0.1:9100   (run from a folder with these packages installed)
 import { S3Client, PutObjectCommand, GetObjectCommand, ListObjectsV2Command, DeleteObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { Upload } from "@aws-sdk/lib-storage";
 import { AwsClient } from "aws4fetch";
 import { Readable } from "node:stream";
 import { createHash, randomBytes } from "node:crypto";
@@ -70,5 +71,19 @@ do {
   token = l.NextContinuationToken;
 } while (token);
 check("sdk paging", keys.length === 12, keys);
+// Multipart through lib-storage: 4 parts sent in parallel, with the SDK's default checksums, then a stream of unknown length.
+const big = randomBytes(17_000_000);
+let up = await new Upload({ client: s3, params: { Bucket: "tare", Key: "js/big", Body: big }, partSize: 5 * 1024 * 1024, queueSize: 4 }).done();
+check("lib-storage etag", /-4"$/.test(up.ETag), up.ETag);
+g = await s3.send(new GetObjectCommand({ Bucket: "tare", Key: "js/big", ChecksumMode: "ENABLED" }));
+check("lib-storage body", Buffer.from(await g.Body.transformToByteArray()).equals(big));
+g = await s3.send(new GetObjectCommand({ Bucket: "tare", Key: "js/big", Range: "bytes=5242870-5242889" }));
+check("lib-storage range across parts", Buffer.from(await g.Body.transformToByteArray()).equals(big.subarray(5242870, 5242890)));
+up = await new Upload({ client: s3, params: { Bucket: "tare", Key: "js/big-stream", Body: Readable.from((function* () { for (let i = 0; i < big.length; i += 65536) yield big.subarray(i, i + 65536); })()), ChecksumAlgorithm: "CRC32C" }, queueSize: 2 }).done();
+g = await s3.send(new GetObjectCommand({ Bucket: "tare", Key: "js/big-stream", ChecksumMode: "ENABLED" }));
+check("lib-storage stream body", Buffer.from(await g.Body.transformToByteArray()).equals(big));
+check("lib-storage stream checksum", !!g.ChecksumCRC32C, JSON.stringify(g.ChecksumType));
+for (const k of ["js/big", "js/big-stream"]) await s3.send(new DeleteObjectCommand({ Bucket: "tare", Key: k }));
+
 await s3.send(new DeleteObjectCommand({ Bucket: "tare", Key: "js/buf" }));
 console.log(`ok: ${passed} checks passed`);
