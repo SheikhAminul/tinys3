@@ -1,7 +1,9 @@
 """Integration tests against a running fillstore node, using boto3 and raw signed requests.
 
-Usage: python3 tests/s3_compat.py http://127.0.0.1:9100
+Usage: python3 tests/s3_compat.py http://127.0.0.1:9100 [gateway]
 Expects the bucket `tare` writable by TESTACCESSKEY0001 and readable by READONLYKEY000001 (see tests/node.toml).
+With `gateway`, the endpoint is a gateway in front of several nodes: the capacity checks at the end, which need
+one node's exact room, are left to tests/gateway.sh, which checks them on each node.
 """
 import concurrent.futures as cf
 import hashlib
@@ -20,6 +22,7 @@ from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
 EP = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:9100"
+GATEWAY = len(sys.argv) > 2 and sys.argv[2] == "gateway"
 RW = ("TESTACCESSKEY0001", "testsecretkey-0123456789abcdefghijklmn")
 RO = ("READONLYKEY000001", "readonlysecret-0123456789abcdefghijklm")
 B = "tare"
@@ -466,6 +469,11 @@ with tempfile.TemporaryDirectory() as d:
 check("no uploads left", not s3.list_multipart_uploads(Bucket=B).get("Uploads"))
 
 # --- capacity: a full node refuses before reading the body ---------------------
+if GATEWAY:
+    h = s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]
+    check("summed usage reported", 0 < int(h["x-fillstore-used"]) < int(h["x-fillstore-capacity"]), h)
+    print(f"ok: {passed} checks passed (capacity checks are in tests/gateway.sh)")
+    sys.exit(0)
 used = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-used"])
 cap = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-capacity"])
 check("usage reported", 0 < used < cap)
