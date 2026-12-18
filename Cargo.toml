@@ -6,8 +6,11 @@ rust-version = "1.90"
 description = "A tiny, hardened S3-compatible object storage server that fills capped nodes in order"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/SheikhAminul/fillstore"
 keywords = ["s3", "object-storage", "storage", "server"]
 categories = ["web-programming::http-server", "filesystem"]
+# The shell and Python test suites stay in the repository; the crate needs only the source.
+exclude = [".github", "tests", "rustfmt.toml"]
 
 [dependencies]
 tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "net", "fs", "io-util", "signal", "time", "sync", "macros"] }

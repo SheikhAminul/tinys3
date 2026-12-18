@@ -15,22 +15,29 @@ RAM, or carry licences and security records that don't fit. fillstore aims to be
 
 1. **Secure:** SigV4 only, every byte checked, no `unsafe` code, strict input limits.
 2. **Fast:** async I/O, one copy per byte on reads, small objects read and written in one disk trip.
-3. **Light on CPU and RAM:** about 4 MB of memory when idle.
+3. **Light on CPU and RAM:** about 7 MB of memory when idle.
 4. **Small:** one 4.3 MB binary (node and gateway), no runtime dependencies beyond the C library.
 
 ## Quick start
 
+Install with Cargo (Rust 1.90 or newer), or build from a clone with `cargo build --release`:
+
 ```sh
-cargo build --release
+cargo install --locked --git https://github.com/SheikhAminul/fillstore
+```
+
+Then write a config from [fillstore.example.toml](fillstore.example.toml) and start a node:
+
+```sh
 cp fillstore.example.toml fillstore.toml   # set capacity, buckets and keys
 chmod 600 fillstore.toml                   # required: the file holds secrets
-./target/release/fillstore serve --config fillstore.toml
+fillstore serve --config fillstore.toml
 ```
 
 For several nodes behind one endpoint, run a gateway too (see [Gateway](#gateway)):
 
 ```sh
-./target/release/fillstore gateway --config gateway.toml
+fillstore gateway --config gateway.toml
 ```
 
 Any S3 client works with path-style addressing:
