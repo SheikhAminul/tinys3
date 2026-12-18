@@ -1,6 +1,7 @@
 # fillstore storage node. Keep this file private: `chmod 600`. The server refuses to start otherwise.
 
-# Address to listen on. There is no TLS yet: use a private network, or put a TLS proxy in front.
+# Address to listen on. Add the [tls] section below to serve HTTPS; without it, use a private network
+# or put a TLS proxy in front.
 listen = "0.0.0.0:9000"
 
 # Where objects and the index live. Created with mode 0700 if missing.
@@ -25,8 +26,25 @@ capacity = "50GB"
 # Log one line per request to stderr. Default false.
 # access_log = false
 
+# This node's name in a gateway's node list (1 to 16 letters, digits or hyphens). Set it on every node
+# behind a gateway: it prefixes multipart upload ids so the gateway can send each part to the right node.
+# node_id = "node1"
+
+# Unfinished multipart uploads: the most kept at once (default 1000), and how many days before an
+# abandoned one is removed (default 7). Their parts count toward capacity until then.
+# max_uploads = 1000
+# upload_expiry_days = 7
+
 # Buckets are fixed here; clients can't create or delete them.
 buckets = ["tare"]
+
+# HTTPS. Tables like [tls] go after the plain settings above. PEM files: the certificate chain
+# (leaf first) and its private key, which must be `chmod 600`.
+# TLS 1.2 and 1.3 only. Send SIGHUP to load renewed files without a restart; bad files are refused
+# and the current certificate stays in use.
+# [tls]
+# cert = "/etc/fillstore/cert.pem"
+# key = "/etc/fillstore/key.pem"
 
 # Keys: 16 to 128 letters and digits for the access key, 32 to 128 printable characters for the secret.
 # Generate a secret with:  head -c 32 /dev/urandom | base64

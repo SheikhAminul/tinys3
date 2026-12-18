@@ -29,6 +29,13 @@ crc32c = "0.6"
 crc64fast-nvme = "1.2"
 getrandom = "0.4"
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+
+[features]
+# Uses aws-lc for TLS so handshakes can use the X25519MLKEM768 post-quantum key exchange.
+# It needs a C toolchain to build and adds about 2 MB to the binary.
+post-quantum = ["rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
 
 [profile.release]
 opt-level = 3

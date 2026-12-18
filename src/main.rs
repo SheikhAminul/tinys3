@@ -10,6 +10,7 @@ mod error;
 mod multipart;
 mod s3;
 mod store;
+mod tls;
 mod util;
 
 use hyper::server::conn::http1;
@@ -30,6 +31,8 @@ const MAX_HEAD: usize = 32 * 1024;
 const MAX_BUF: usize = 64 * 1024;
 /// How long open requests get to finish after a shutdown signal.
 const DRAIN: Duration = Duration::from_secs(30);
+/// A client has this long to finish the TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "usage:
   fillstore serve --config <file>          run a storage node
@@ -104,12 +107,30 @@ fn serve(path: PathBuf) -> ExitCode {
 }
 
 async fn run(app: Arc<s3::App>) -> ExitCode {
+    let tls = match app.config.tls.clone().map(tls::Tls::new).transpose() {
+        Ok(t) => t.map(Arc::new),
+        Err(e) => return fail(&e),
+    };
     let listener = match TcpListener::bind(app.config.listen).await {
         Ok(l) => l,
         Err(e) => return fail(&format!("can't listen on {}: {e}", app.config.listen)),
     };
     let u = app.store.usage();
-    eprintln!("fillstore {} listening on {} ({} of {} bytes used)", env!("CARGO_PKG_VERSION"), app.config.listen, u.used, u.capacity);
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    eprintln!("fillstore {} listening on {scheme}://{} ({} of {} bytes used)", env!("CARGO_PKG_VERSION"), app.config.listen, u.used, u.capacity);
+    if let Some(tls) = &tls {
+        let tls = tls.clone();
+        let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            Ok(h) => h,
+            Err(e) => return fail(&format!("can't install a SIGHUP handler: {e}")),
+        };
+        tokio::spawn(async move {
+            while hup.recv().await.is_some() {
+                let tls = tls.clone();
+                let _ = tokio::task::spawn_blocking(move || tls.reload()).await;
+            }
+        });
+    }
     let slots = Arc::new(Semaphore::new(app.config.max_connections));
     let (stop_tx, stop_rx) = watch::channel(false);
     let shutdown = shutdown_signal();
@@ -133,26 +154,17 @@ async fn run(app: Arc<s3::App>) -> ExitCode {
         };
         let _ = stream.set_nodelay(true);
         let app = app.clone();
-        let mut stop = stop_rx.clone();
+        let stop = stop_rx.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let svc = service_fn(move |req| {
-                let app = app.clone();
-                async move { Ok::<_, std::convert::Infallible>(s3::handle(app, req).await) }
-            });
-            let conn = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(HEADER_TIMEOUT)
-                .max_header_size(MAX_HEAD)
-                .max_buf_size(MAX_BUF)
-                .keep_alive(true)
-                .serve_connection(TokioIo::new(stream), svc);
-            tokio::pin!(conn);
-            tokio::select! {
-                _ = conn.as_mut() => {}
-                _ = stop.changed() => {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
+            match tls {
+                None => serve_connection(app, stream, stop).await,
+                Some(tls) => {
+                    // Failed and slow handshakes are dropped quietly: they are scanners or broken clients.
+                    if let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.acceptor.accept(stream)).await {
+                        serve_connection(app, stream, stop).await;
+                    }
                 }
             }
         });
@@ -165,6 +177,34 @@ async fn run(app: Arc<s3::App>) -> ExitCode {
         eprintln!("warning: some requests were still running after {}s and were cut off", DRAIN.as_secs());
     }
     ExitCode::SUCCESS
+}
+
+async fn serve_connection<S>(app: Arc<s3::App>, stream: S, mut stop: watch::Receiver<bool>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    if *stop.borrow() {
+        return;
+    }
+    let svc = service_fn(move |req| {
+        let app = app.clone();
+        async move { Ok::<_, std::convert::Infallible>(s3::handle(app, req).await) }
+    });
+    let conn = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT)
+        .max_header_size(MAX_HEAD)
+        .max_buf_size(MAX_BUF)
+        .keep_alive(true)
+        .serve_connection(TokioIo::new(stream), svc);
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => {}
+        _ = stop.changed() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
+    }
 }
 
 async fn shutdown_signal() {

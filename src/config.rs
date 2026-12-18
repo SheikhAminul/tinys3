@@ -45,6 +45,8 @@ pub struct Config {
     pub max_uploads: usize,
     /// Unfinished multipart uploads older than this are removed, in milliseconds.
     pub upload_expiry_ms: i64,
+    /// Serve HTTPS with these files instead of plain HTTP.
+    pub tls: Option<crate::tls::Files>,
     pub buckets: Vec<String>,
     pub keys: HashMap<String, Key>,
 }
@@ -71,8 +73,17 @@ struct RawConfig {
     max_uploads: Option<usize>,
     #[serde(default)]
     upload_expiry_days: Option<u32>,
+    #[serde(default)]
+    tls: Option<RawTls>,
     buckets: Vec<String>,
     keys: Vec<RawKey>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTls {
+    cert: PathBuf,
+    key: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +193,7 @@ impl Config {
             node_id: raw.node_id,
             max_uploads,
             upload_expiry_ms: expiry_days as i64 * 86_400_000,
+            tls: raw.tls.map(|t| crate::tls::Files { cert: t.cert, key: t.key }),
             buckets: raw.buckets,
             keys,
         })
@@ -223,5 +235,15 @@ read_write = ["files"]
         assert!(!valid_bucket_name("192.168.1.1"));
         assert!(!valid_bucket_name("a..b"));
         assert!(valid_bucket_name("my-bucket.1"));
+        assert!(Config::parse(&OK.replace("capacity", "node_id = \"bad id\"\ncapacity")).is_err());
+        assert!(Config::parse(&OK.replace("[[keys]]", "[tls]\ncert = \"c.pem\"\n[[keys]]")).is_err());
+    }
+
+    #[test]
+    fn parses_tls() {
+        let c = Config::parse(&OK.replace("[[keys]]", "[tls]\ncert = \"c.pem\"\nkey = \"k.pem\"\n[[keys]]")).unwrap();
+        let t = c.tls.unwrap();
+        assert_eq!((t.cert.to_str(), t.key.to_str()), (Some("c.pem"), Some("k.pem")));
+        assert!(Config::parse(OK).unwrap().tls.is_none());
     }
 }
