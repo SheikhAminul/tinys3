@@ -1,0 +1,40 @@
+[package]
+name = "fillstore"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A tiny, hardened S3-compatible object storage server that fills capped nodes in order"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["s3", "object-storage", "storage", "server"]
+categories = ["web-programming::http-server", "filesystem"]
+
+[dependencies]
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "net", "fs", "io-util", "signal", "time", "sync", "macros"] }
+hyper = { version = "1.13", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+bytes = "1.12"
+redb = { version = "5", default-features = false, features = ["std"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+quick-xml = { version = "0.42", default-features = false }
+hmac = "0.13"
+sha2 = { version = "0.11", default-features = false }
+sha1 = { version = "0.11", default-features = false }
+md-5 = { version = "0.11", default-features = false }
+subtle = { version = "2.6", default-features = false }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+crc32fast = "1.5"
+crc32c = "0.6"
+crc64fast-nvme = "1.2"
+getrandom = "0.4"
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
+incremental = false

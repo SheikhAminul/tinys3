@@ -1,0 +1,93 @@
+#!/bin/sh
+# Crash and recovery tests: kill -9 mid-upload, orphan files, a lost index, and clean restarts.
+# Usage: tests/recovery.sh <fillstore binary> <python with boto3>
+set -eu
+BIN=$1; PY=$2
+DIR=$(mktemp -d); trap 'pkill -f "fillstore serve --config $DIR" || true; rm -rf "$DIR"' EXIT
+sed "s|./data|$DIR/data|; s|9100|9111|" "$(dirname "$0")/node.toml" > "$DIR/node.toml"; chmod 600 "$DIR/node.toml"
+EP=http://127.0.0.1:9111
+start() { "$BIN" serve --config "$DIR/node.toml" >> "$DIR/log" 2>&1 & echo $! > "$DIR/pid"; sleep 0.5; }
+py() { "$PY" - "$EP" "$@"; }
+HELP='
+import sys, boto3, hashlib
+from botocore.config import Config
+ep = sys.argv[1]
+s3 = boto3.client("s3", endpoint_url=ep, aws_access_key_id="TESTACCESSKEY0001", aws_secret_access_key="testsecretkey-0123456789abcdefghijklmn", region_name="us-east-1", config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 1}))
+def used(): return int(s3.head_bucket(Bucket="tare")["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-used"])
+def listed(): return sum(o["Size"] for p in s3.get_paginator("list_objects_v2").paginate(Bucket="tare") for o in p.get("Contents", []))
+'
+ok() { echo "ok: $1"; }
+
+start
+py <<EOF2
+$HELP
+for i in range(50):
+    s3.put_object(Bucket="tare", Key=f"r/{i}", Body=hashlib.sha256(str(i).encode()).digest() * (i + 1))
+assert used() == listed() > 0
+EOF2
+ok "50 objects written"
+
+# kill -9 while an upload is in flight: the half-written file must not appear, and space must come back.
+py <<EOF2 &
+$HELP
+import socket, urllib.parse
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
+req = AWSRequest(method="PUT", url=ep + "/tare/r/partial", headers={"X-Amz-Content-SHA256": "UNSIGNED-PAYLOAD", "Content-Length": str(20_000_000)})
+SigV4Auth(Credentials("TESTACCESSKEY0001", "testsecretkey-0123456789abcdefghijklmn"), "s3", "us-east-1").add_auth(req)
+p = req.prepare()
+s = socket.create_connection(("127.0.0.1", 9111))
+s.sendall(("PUT /tare/r/partial HTTP/1.1\r\n" + "Host: 127.0.0.1:" + "9111" + "\r\n" + "".join(f"{k}: {v}\r\n" for k, v in p.headers.items()) + "\r\n").encode())
+import time
+for _ in range(40):
+    s.sendall(b"z" * 100_000); time.sleep(0.05)
+EOF2
+sleep 1
+test "$(ls "$DIR/data/tmp" | wc -l)" -ge 1
+kill -9 "$(cat "$DIR/pid")"; wait 2>/dev/null || true
+# A stray file the index doesn't know, as a crash between rename and commit would leave.
+mkdir -p "$DIR/data/objects/ff/ee"; echo stray > "$DIR/data/objects/ff/ee/ffee0000000000000000000000000000"
+start
+grep -q "removed 1 orphan" "$DIR/log"
+test "$(ls "$DIR/data/tmp" | wc -l)" -eq 0
+test ! -e "$DIR/data/objects/ff/ee/ffee0000000000000000000000000000"
+py <<EOF2
+$HELP
+from botocore.exceptions import ClientError
+try:
+    s3.head_object(Bucket="tare", Key="r/partial"); raise SystemExit("partial upload visible")
+except ClientError: pass
+for i in range(50):
+    assert s3.get_object(Bucket="tare", Key=f"r/{i}")["Body"].read() == hashlib.sha256(str(i).encode()).digest() * (i + 1)
+assert used() == listed()
+EOF2
+ok "kill -9 mid-upload: no partial object, temp file and orphan removed, data intact"
+
+# Clean shutdown records itself, so the next start skips the scan.
+kill -TERM "$(cat "$DIR/pid")"; sleep 0.5
+test -e "$DIR/data/clean-shutdown"
+: > "$DIR/log"; start
+! grep -q "wasn't clean" "$DIR/log"
+ok "SIGTERM: clean restart without a scan"
+
+# Lost index: rebuild from the object files' footers.
+kill -TERM "$(cat "$DIR/pid")"; sleep 0.5
+py <<EOF2 2>/dev/null || true
+EOF2
+rm "$DIR/data/index.redb"
+"$BIN" rebuild-index --data "$DIR/data" | grep -q "50 object"
+start
+py <<EOF2
+$HELP
+for i in range(50):
+    assert s3.get_object(Bucket="tare", Key=f"r/{i}")["Body"].read() == hashlib.sha256(str(i).encode()).digest() * (i + 1)
+assert used() == listed()
+EOF2
+ok "rebuild-index restores every object and the used total"
+
+# rebuild-index refuses to overwrite an index that exists.
+kill -TERM "$(cat "$DIR/pid")"; sleep 0.5
+! "$BIN" rebuild-index --data "$DIR/data" 2>/dev/null
+ok "rebuild-index won't replace an existing index"
+echo "all recovery tests passed"

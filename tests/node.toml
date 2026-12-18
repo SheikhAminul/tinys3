@@ -1,0 +1,16 @@
+listen = "127.0.0.1:9100"
+data_dir = "./data"
+capacity = "60MB"
+min_free = "100MB"
+max_object_size = "100MB"
+buckets = ["tare", "other"]
+
+[[keys]]
+access_key = "TESTACCESSKEY0001"
+secret_key = "testsecretkey-0123456789abcdefghijklmn"
+read_write = ["tare"]
+
+[[keys]]
+access_key = "READONLYKEY000001"
+secret_key = "readonlysecret-0123456789abcdefghijklm"
+read = ["*"]

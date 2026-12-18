@@ -1,0 +1,21 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release && ls -l target/release/fillstore
+      - name: Integration tests
+        run: |
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q boto3 awscrt
+          cd tests && cp node.toml /tmp/node.toml && chmod 600 /tmp/node.toml && sed -i 's|./data|/tmp/fsdata|' /tmp/node.toml
+          ../target/release/fillstore serve --config /tmp/node.toml & sleep 1
+          /tmp/venv/bin/python3 s3_compat.py http://127.0.0.1:9100
+          cd .. && tests/recovery.sh target/release/fillstore /tmp/venv/bin/python3
