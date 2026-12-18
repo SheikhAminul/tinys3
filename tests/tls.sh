@@ -2,7 +2,8 @@
 # TLS tests: SDK traffic over HTTPS, protocol versions, bad files, slow handshakes and certificate reload.
 # Usage: tests/tls.sh <fillstore binary> <python with boto3>
 set -eu
-BIN=$1; PY=$2
+BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); case $2 in /*) PY=$2 ;; */*) PY=$(pwd)/$2 ;; *) PY=$2 ;; esac
+T=$(cd "$(dirname "$0")" && pwd)
 DIR=$(mktemp -d); trap 'pkill -f "fillstore serve --config $DIR" || true; rm -rf "$DIR"' EXIT
 cd "$DIR"
 ok() { echo "ok: $1"; }
@@ -17,7 +18,7 @@ leaf() {
 }
 leaf first; leaf second; leaf other
 cp first.pem cert.pem; cp first.key key.pem; chmod 600 key.pem
-sed "s|./data|$DIR/data|; s|9100|9112|" "$OLDPWD/$(dirname "$0")/node.toml" > node.toml
+sed "s|./data|$DIR/data|; s|9100|9112|" "$T/node.toml" > node.toml
 printf '\n[tls]\ncert = "%s/cert.pem"\nkey = "%s/key.pem"\n' "$DIR" "$DIR" > tls.part
 # [tls] has to come before the [[keys]] tables.
 awk -v t="$(cat tls.part)" '/^\[\[keys\]\]/ && !d {print t; print ""; d=1} {print}' node.toml > n && mv n node.toml; chmod 600 node.toml
