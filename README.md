@@ -1,11 +1,11 @@
 # fillstore
 
 A small, S3-compatible object store written in Rust. Each node has a fixed capacity (for example 50 GB).
-A gateway (not built yet) will fill one node before using the next, and send new writes back to a node as
-soon as deletes or expiry free space on it.
+A gateway fills one node before using the next, and sends new writes back to a node as soon as deletes or
+expiry free space on it.
 
-> **Status: early development, not production-ready.** The storage node works and is tested, but there is
-> no TLS, no multipart upload and no gateway yet. See [Status](#status) for what's done and what's left.
+> **Status: early development, not production-ready.** The storage node and the gateway work and are
+> tested, but neither has run in production yet. See [Status](#status) for what's done and what's left.
 
 ## Why
 
@@ -15,7 +15,7 @@ RAM, or carry licences and security records that don't fit. fillstore aims to be
 1. **Secure:** SigV4 only, every byte checked, no `unsafe` code, strict input limits.
 2. **Fast:** async I/O, one copy per byte on reads, small objects read and written in one disk trip.
 3. **Light on CPU and RAM:** about 4 MB of memory when idle.
-4. **Small:** one 2.2 MB binary, no runtime dependencies beyond libc.
+4. **Small:** one 4.3 MB binary (node and gateway), no runtime dependencies beyond the C library.
 
 ## Quick start
 
@@ -58,8 +58,48 @@ fillstore --version
 | Multipart upload, CopyObject, versioning, ACLs, tagging, lifecycle | Not yet. Returns 501 NotImplemented rather than silently ignoring |
 | SigV2, virtual-hosted bucket names | No. SigV4 and path-style only |
 
-`HeadBucket` also returns `x-fillstore-used` and `x-fillstore-capacity` to keys that can write, which the
-gateway will use to place new objects.
+`HeadBucket` also returns `x-fillstore-used` and `x-fillstore-capacity` to keys that can write.
+
+## Gateway
+
+`fillstore gateway --config gateway.toml` (see [gateway.example.toml](gateway.example.toml)) serves the same
+S3 API from one endpoint in front of several nodes. A new object goes to the first node in the list with room
+for it; an overwrite stays on the node that holds the key if it still fits there. Space freed by deletes on an
+earlier node is used again for the next write.
+
+How it works: the gateway checks each client's signature and access with the same code as a node, then
+forwards the client's request unchanged (body streamed, never buffered), so the node checks the signature,
+body digests and checksums again. To find a key it asks every node in parallel (`HEAD`), signing those and
+its other own requests with the gateway key. Each object lives on one node. If a key is found on two nodes
+(an overwrite that moved to another node, or a node that was down during a delete), the newest copy wins and
+the older one is removed with a delete that only succeeds if that copy hasn't changed since. Listings ask
+every node and merge the answers into one sorted, paged listing. Multipart uploads start on the first node
+with at least `multipart_headroom` free (else the one with the most room); the node's id inside the upload id
+sends every later part to the same node.
+
+Setup: every node needs a distinct `node_id` matching its `id` in the gateway's list, the same client keys and
+buckets as the gateway, and the gateway key with `read_write` to those buckets. Node clocks must be in sync
+(NTP), because the newest modification time decides between two copies. Keep the nodes reachable only by
+the gateway or use `https://` node URLs; on start the gateway warns about any node it can't reach, that
+refuses its key, or whose `node_id` doesn't match.
+
+Where the gateway differs from a single node:
+
+- **Extra round trip:** GET, HEAD, PUT and Complete first look the key up on every node.
+- **A node down:** keys on the other nodes can still be read and written, but a key that isn't found while a
+  node is unreachable answers 503 SlowDown rather than 404, and so do DELETE, DeleteObjects, listings,
+  HeadBucket and `If-None-Match: *` writes, since the missing node might hold the key. Clients retry 503s.
+  A copy on a node that was down during a delete that answered 503 comes back if the client never retries.
+- **`If-None-Match: *`** on PUT is checked across all nodes and again on the chosen node, but not atomically
+  across nodes. Other `If-None-Match` values and `If-Match` on PUT return 501.
+- **Full:** 507 InsufficientStorage when no node has room; if a node fills up between the lookup and the
+  write, the answer is 503 so the client retries and the gateway picks again.
+- **DeleteObjects** goes to every node; the answer is passed on if all nodes agree, else 503. It must be sent
+  with a Content-Length (not `aws-chunked`).
+- **HeadBucket** sums `x-fillstore-used` and `x-fillstore-capacity` over all nodes. Other `x-fillstore-*`
+  headers from nodes are removed.
+- **Request ids** are the node's for forwarded requests, the gateway's own for merged answers.
+
 
 ## Security
 
@@ -98,7 +138,7 @@ for CPU. Treat these as a first baseline, not a benchmark.
 
 | Measure | Result |
 | --- | --- |
-| Binary size | 2.2 MB (2,251,872 bytes), stripped, links only libc |
+| Binary size | 4.3 MB (4,324,080 bytes) with the gateway, stripped, links only libc, libm and libgcc_s |
 | Memory, idle | 4.4 MB resident (0.4 MB private) |
 | Memory, peak under load | 24 MB (64 connections) |
 | Memory with 100,000 objects | 29 MB peak while writing; index file 16 MB |
@@ -114,6 +154,22 @@ for CPU. Treat these as a first baseline, not a benchmark.
 
 Every PUT syncs its file, its folder and the index to disk, so small-write speed depends mostly on the disk.
 
+Through the gateway, measured the same day on the same machine: two nodes, the gateway and oha all shared the
+4 vCPUs, so these numbers are limited by CPU. "Direct" is the same request sent straight to the node.
+
+| Measure | Direct to a node | Through the gateway |
+| --- | --- | --- |
+| GET 4 KB, 64 connections | 24,800 requests/s, p99 5.4 ms | 11,100 requests/s, p99 10.6 ms |
+| HEAD, 64 connections | 33,600 requests/s, p99 4.1 ms | 12,000 requests/s, p99 9.5 ms |
+| GET 10 MB, 8 connections | 3.4 GiB/s | 2.0 GiB/s |
+| PUT 4 KB, 1 connection | 745 requests/s, median 1.2 ms | 572 requests/s, median 1.6 ms |
+| PUT 4 KB, 16 connections | 4,750 requests/s, p99 6.6 ms | 3,500 requests/s, p99 10.8 ms |
+| PUT 10 MB, 4 connections | 720 MB/s | 620 MB/s |
+
+The gateway itself used 5.3 MB of memory idle and 15.6 MB at peak, and about 110 µs of CPU per small GET or
+HEAD (a lookup on both nodes plus the forwarded request), 150 µs per small PUT, and about 6 ms per 10 MB GET
+or PUT (0.6 ms per MB streamed).
+
 ## Testing
 
 ```sh
@@ -125,6 +181,7 @@ cp tests/node.toml /tmp/node.toml && chmod 600 /tmp/node.toml
 python3 tests/s3_compat.py http://127.0.0.1:9100      # needs boto3 and awscrt
 node tests/js_compat.mjs http://127.0.0.1:9100        # needs @aws-sdk/client-s3, @aws-sdk/s3-request-presigner, aws4fetch
 tests/recovery.sh target/release/fillstore python3    # kill -9 mid-upload, orphans, lost index
+tests/gateway.sh target/release/fillstore python3     # two nodes and a gateway, over HTTP and HTTPS
 ```
 
 What the integration tests cover: the AWS CLI, boto3, the AWS SDK for JavaScript v3 and aws4fetch;
@@ -142,10 +199,10 @@ Built so far (step 1 of the design):
 - [x] Crash safety: synced writes, orphan cleanup, `rebuild-index`
 - [x] Tests with AWS CLI, boto3, AWS SDK for JavaScript v3 and aws4fetch
 - [x] First measurements of size, memory, CPU and throughput
+- [x] Gateway: one endpoint in front of the nodes that fills them in order (step 2)
 
 Next:
 
-- [ ] Gateway: one endpoint in front of the nodes that fills them in order (step 2)
 - [ ] Multipart upload. The AWS CLI and SDK upload helpers switch to multipart above 8 MB by default, so
       large uploads from those tools fail with 501 until this lands. Single PUTs, which TareAI uses, work.
 - [ ] TLS (step 4)

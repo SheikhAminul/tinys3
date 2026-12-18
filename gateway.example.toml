@@ -1,0 +1,47 @@
+# fillstore gateway. Keep this file private: `chmod 600`. The gateway refuses to start otherwise.
+# Run it with:  fillstore gateway --config gateway.toml
+
+# Address clients connect to. A [tls] section (as in fillstore.example.toml) makes it serve HTTPS.
+listen = "0.0.0.0:9000"
+
+# Largest single PUT the gateway accepts (default 5GiB). Keep it no larger than the nodes' own limit.
+# max_object_size = "5GiB"
+
+# Open client connections allowed at once (default 256), and one log line per request (default false).
+# max_connections = 256
+# access_log = false
+
+# A new multipart upload goes to the first node with at least this much room, or else to the node with the
+# most room, because its final size isn't known when it starts. Default 5GiB.
+# multipart_headroom = "5GiB"
+
+# PEM file of the certificate authorities that signed https nodes' certificates. Without it the system's
+# trusted roots are used.
+# ca_file = "/etc/fillstore/nodes-ca.pem"
+
+# Must list the same buckets as every node.
+buckets = ["tare"]
+
+# The key the gateway signs its own requests to nodes with (lookups, listings, removing stale copies).
+# Add it to every node's [[keys]] with read_write to the same buckets, and never give it to a client:
+# the gateway refuses it from clients.
+[gateway_key]
+access_key = "REPLACEWITHGATEWAYKEY1"
+secret_key = "replace-with-another-long-random-secret"
+
+# Nodes, in fill order: new objects go to the first node with room. Each id must match that node's
+# `node_id`. Use https:// for nodes reached over a network you don't control.
+[[nodes]]
+id = "node1"
+url = "http://10.0.0.11:9000"
+
+[[nodes]]
+id = "node2"
+url = "http://10.0.0.12:9000"
+
+# Client keys, exactly as on the nodes: every node checks the client's signature again, so each node must
+# hold the same client keys and access rules as the gateway.
+[[keys]]
+access_key = "REPLACEWITHYOURKEY01"
+secret_key = "replace-with-a-long-random-secret-from-the-command-above"
+read_write = ["tare"]
