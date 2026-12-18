@@ -5,17 +5,22 @@ mod auth;
 mod body;
 mod checksum;
 mod chunked;
+mod client;
 mod config;
 mod error;
+mod gateway;
 mod multipart;
 mod s3;
 mod store;
 mod tls;
 mod util;
 
+use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
+use hyper::{Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -36,6 +41,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "usage:
   fillstore serve --config <file>          run a storage node
+  fillstore gateway --config <file>        run a gateway in front of storage nodes
   fillstore rebuild-index --data <dir>     rebuild a lost index from the object files
   fillstore --version";
 
@@ -45,6 +51,10 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("serve") => match arg("--config") {
             Some(path) => serve(path),
+            None => usage(),
+        },
+        Some("gateway") => match arg("--config") {
+            Some(path) => gateway(path),
             None => usage(),
         },
         Some("rebuild-index") => match arg("--data") {
@@ -76,7 +86,7 @@ fn fail(msg: &str) -> ExitCode {
 }
 
 fn serve(path: PathBuf) -> ExitCode {
-    let config = match config::Config::load(&path) {
+    let config = match config::Config::load(&path, config::Role::Node) {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
@@ -91,14 +101,14 @@ fn serve(path: PathBuf) -> ExitCode {
         Ok(s) => s,
         Err(e) => return fail(&e),
     };
-    // A few worker threads are plenty: the work is I/O, and each thread costs memory.
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4);
-    let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(threads).max_blocking_threads(16).enable_all().build() {
+    let rt = match runtime(16) {
         Ok(rt) => rt,
-        Err(e) => return fail(&format!("can't start the runtime: {e}")),
+        Err(e) => return fail(&e),
     };
+    let u = store.usage();
+    let detail = format!("({} of {} bytes used)", u.used, u.capacity);
     let app = Arc::new(s3::App { config, store: store.clone(), started_ms: util::now_ms() });
-    let code = rt.block_on(run(app));
+    let code = rt.block_on(run(app, detail));
     drop(rt);
     if code == ExitCode::SUCCESS {
         store.close();
@@ -106,18 +116,77 @@ fn serve(path: PathBuf) -> ExitCode {
     code
 }
 
-async fn run(app: Arc<s3::App>) -> ExitCode {
-    let tls = match app.config.tls.clone().map(tls::Tls::new).transpose() {
+fn gateway(path: PathBuf) -> ExitCode {
+    let config = match config::Config::load(&path, config::Role::Gateway) {
+        Ok(c) => c,
+        Err(e) => return fail(&e),
+    };
+    let gw = match gateway::Gateway::new(config) {
+        Ok(g) => Arc::new(g),
+        Err(e) => return fail(&e),
+    };
+    // The gateway touches no disk; its blocking pool only resolves node host names.
+    let rt = match runtime(4) {
+        Ok(rt) => rt,
+        Err(e) => return fail(&e),
+    };
+    let detail = gw.describe();
+    rt.block_on(async {
+        tokio::spawn(gw.clone().check_nodes());
+        run(gw, detail).await
+    })
+}
+
+/// A few worker threads are plenty: the work is I/O, and each thread costs memory.
+fn runtime(blocking: usize) -> Result<tokio::runtime::Runtime, String> {
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(4);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .max_blocking_threads(blocking)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("can't start the runtime: {e}"))
+}
+
+/// What the listener serves: a storage node or a gateway. Both share the listener, TLS, limits and shutdown.
+trait Handler: Send + Sync + 'static {
+    type Body: hyper::body::Body<Data = bytes::Bytes, Error = std::io::Error> + Send + 'static;
+    fn config(&self) -> &config::Config;
+    fn call(self: Arc<Self>, req: Request<Incoming>) -> impl Future<Output = Response<Self::Body>> + Send;
+}
+
+impl Handler for s3::App {
+    type Body = body::Body;
+    fn config(&self) -> &config::Config {
+        &self.config
+    }
+    fn call(self: Arc<Self>, req: Request<Incoming>) -> impl Future<Output = Response<body::Body>> + Send {
+        s3::handle(self, req)
+    }
+}
+
+impl Handler for gateway::Gateway {
+    type Body = gateway::GwBody;
+    fn config(&self) -> &config::Config {
+        &self.config
+    }
+    fn call(self: Arc<Self>, req: Request<Incoming>) -> impl Future<Output = Response<gateway::GwBody>> + Send {
+        gateway::handle(self, req)
+    }
+}
+
+async fn run<H: Handler>(app: Arc<H>, detail: String) -> ExitCode {
+    let config = app.config();
+    let tls = match config.tls.clone().map(tls::Tls::new).transpose() {
         Ok(t) => t.map(Arc::new),
         Err(e) => return fail(&e),
     };
-    let listener = match TcpListener::bind(app.config.listen).await {
+    let listener = match TcpListener::bind(config.listen).await {
         Ok(l) => l,
-        Err(e) => return fail(&format!("can't listen on {}: {e}", app.config.listen)),
+        Err(e) => return fail(&format!("can't listen on {}: {e}", config.listen)),
     };
-    let u = app.store.usage();
     let scheme = if tls.is_some() { "https" } else { "http" };
-    eprintln!("fillstore {} listening on {scheme}://{} ({} of {} bytes used)", env!("CARGO_PKG_VERSION"), app.config.listen, u.used, u.capacity);
+    eprintln!("fillstore {} listening on {scheme}://{} {detail}", env!("CARGO_PKG_VERSION"), config.listen);
     if let Some(tls) = &tls {
         let tls = tls.clone();
         let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
@@ -131,7 +200,8 @@ async fn run(app: Arc<s3::App>) -> ExitCode {
             }
         });
     }
-    let slots = Arc::new(Semaphore::new(app.config.max_connections));
+    let max_connections = config.max_connections;
+    let slots = Arc::new(Semaphore::new(max_connections));
     let (stop_tx, stop_rx) = watch::channel(false);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -172,14 +242,14 @@ async fn run(app: Arc<s3::App>) -> ExitCode {
     eprintln!("shutting down; letting open requests finish");
     drop(listener);
     let _ = stop_tx.send(true);
-    let all = app.config.max_connections as u32;
+    let all = max_connections as u32;
     if tokio::time::timeout(DRAIN, slots.acquire_many(all)).await.is_err() {
         eprintln!("warning: some requests were still running after {}s and were cut off", DRAIN.as_secs());
     }
     ExitCode::SUCCESS
 }
 
-async fn serve_connection<S>(app: Arc<s3::App>, stream: S, mut stop: watch::Receiver<bool>)
+async fn serve_connection<H: Handler, S>(app: Arc<H>, stream: S, mut stop: watch::Receiver<bool>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -188,7 +258,7 @@ where
     }
     let svc = service_fn(move |req| {
         let app = app.clone();
-        async move { Ok::<_, std::convert::Infallible>(s3::handle(app, req).await) }
+        async move { Ok::<_, std::convert::Infallible>(app.call(req).await) }
     });
     let conn = http1::Builder::new()
         .timer(TokioTimer::new())

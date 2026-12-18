@@ -5,6 +5,7 @@ use crate::error::S3Error;
 use crate::util::{hex, parse_amz_date, unhex, uri_decode, uri_encode};
 use hmac::{Hmac, KeyInit, Mac};
 use hyper::HeaderMap;
+use hyper::header::HeaderValue;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -273,6 +274,36 @@ pub fn verify(config: &Config, method: &str, raw_path: &str, raw_query: &str, he
     finish(config, method, raw_path, raw_query, headers, now_ms, parsed, &payload_value, presigned)
 }
 
+/// Signs a request this server sends itself (a gateway asking its nodes) with a SigV4 header signature over
+/// every header in `headers`, which must already hold `host`. `payload` is the body's SHA-256 in hex, or
+/// `UNSIGNED-PAYLOAD`. `raw_path` and `raw_query` are exactly as they will be sent.
+#[allow(clippy::too_many_arguments)]
+pub fn sign(access_key: &str, secret: &str, method: &str, raw_path: &str, raw_query: &str, headers: &mut HeaderMap, payload: &str, now_ms: i64) {
+    let amz_date = crate::util::amz_date(now_ms);
+    let date = &amz_date[..8];
+    let region = "us-east-1";
+    headers.insert("x-amz-date", HeaderValue::from_str(&amz_date).expect("dates are ASCII"));
+    headers.insert("x-amz-content-sha256", HeaderValue::from_str(payload).expect("payload hashes are ASCII"));
+    headers.remove(hyper::header::AUTHORIZATION);
+    let mut signed: Vec<String> = headers.keys().map(|k| k.as_str().to_string()).collect();
+    signed.sort();
+    signed.dedup();
+    let path = uri_decode(raw_path).unwrap_or_default();
+    // The values are this server's own; canonical_headers fails only on non-ASCII values, which it never sets.
+    let canonical = format!(
+        "{method}\n{}\n{}\n{}\n{}\n{payload}",
+        uri_encode(&path, true),
+        canonical_query(raw_query, false).unwrap_or_default(),
+        canonical_headers(headers, &signed).unwrap_or_default(),
+        signed.join(";"),
+    );
+    let scope = format!("{date}/{region}/s3/aws4_request");
+    let string_to_sign = format!("{ALGORITHM}\n{amz_date}\n{scope}\n{}", sha256_hex(canonical.as_bytes()));
+    let sig = hmac(&signing_key(secret, date, region), string_to_sign.as_bytes());
+    let value = format!("{ALGORITHM} Credential={access_key}/{scope},SignedHeaders={},Signature={}", signed.join(";"), hex(&sig));
+    headers.insert(hyper::header::AUTHORIZATION, HeaderValue::from_str(&value).expect("the authorization header is ASCII"));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish(
     config: &Config,
@@ -331,7 +362,7 @@ fn finish(
 mod tests {
     //! Checked against the worked examples in AWS's SigV4 documentation for S3.
     use super::*;
-    use hyper::header::{HeaderName, HeaderValue};
+    use hyper::header::HeaderName;
 
     const AK: &str = "AKIAIOSFODNN7EXAMPLE";
     const SK: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
@@ -423,6 +454,33 @@ mod tests {
         assert!(verify(&c, "GET", "/test.txt", PRESIGNED, &both, T).is_err());
         let long = PRESIGNED.replace("X-Amz-Expires=86400", "X-Amz-Expires=604801");
         assert!(verify(&c, "GET", "/test.txt", &long, &h, T).is_err());
+    }
+
+    #[test]
+    fn signs_what_verify_accepts() {
+        let c = config();
+        for (method, path, query) in [
+            ("HEAD", "/examplebucket/a%20b/c%2Bd", ""),
+            ("GET", "/examplebucket", "list-type=2&prefix=a%2F&start-after=x%20y&max-keys=5&encoding-type=url"),
+            ("DELETE", "/examplebucket/%C3%BCml%C3%A4ut", ""),
+            ("GET", "/examplebucket", "uploads&key-marker=k"),
+        ] {
+            let mut h = headers(&[("host", "10.0.0.2:9000"), ("x-fillstore-if-mtime", "123")]);
+            sign(AK, SK, method, path, query, &mut h, EMPTY_SHA256, T);
+            let a = verify(&c, method, path, query, &h, T + 1000).unwrap();
+            assert_eq!(a.access_key, AK);
+            assert!(!a.presigned);
+            // The signature covers the method, path, query and every header.
+            assert!(verify(&c, "PUT", path, query, &h, T).is_err());
+            assert!(verify(&c, method, "/examplebucket/other", query, &h, T).is_err());
+            assert!(verify(&c, method, path, "max-keys=6", &h, T).is_err());
+            let mut t = h.clone();
+            t.insert("x-fillstore-if-mtime", HeaderValue::from_static("124"));
+            assert_eq!(verify(&c, method, path, query, &t, T).err().unwrap().code, "SignatureDoesNotMatch");
+        }
+        let mut h = headers(&[("host", "x")]);
+        sign(AK, "not-the-secret-0123456789abcdefghij", "GET", "/examplebucket", "", &mut h, "UNSIGNED-PAYLOAD", T);
+        assert_eq!(verify(&c, "GET", "/examplebucket", "", &h, T).err().unwrap().code, "SignatureDoesNotMatch");
     }
 
     #[test]

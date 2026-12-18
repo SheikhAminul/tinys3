@@ -73,7 +73,7 @@ fn load(files: &Files) -> Result<CertifiedKey, String> {
 }
 
 /// ring by default; aws-lc with post-quantum key exchange preferred when built with `--features post-quantum`.
-fn provider() -> rustls::crypto::CryptoProvider {
+pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
     #[cfg(feature = "post-quantum")]
     return rustls::crypto::aws_lc_rs::default_provider();
     // rustls marks ring deprecated only because it lacks post-quantum key exchange; X25519 and the rest are sound.

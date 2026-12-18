@@ -26,7 +26,7 @@ const BODY_IDLE: Duration = Duration::from_secs(60);
 const MAX_KEY_BYTES: usize = 1024;
 const MAX_USER_META: usize = 2048;
 /// DeleteObjects and CompleteMultipartUpload bodies; 10,000 parts fit with room to spare.
-const MAX_XML_BODY: usize = 2 << 20;
+pub(crate) const MAX_XML_BODY: usize = 2 << 20;
 /// S3's largest part.
 const MAX_PART_SIZE: u64 = 5 << 30;
 const MAX_DELETE_KEYS: usize = 1000;
@@ -64,12 +64,12 @@ pub struct App {
     pub started_ms: i64,
 }
 
-type Resp = Response<Body>;
+pub(crate) type Resp = Response<Body>;
 
-struct Ctx<'a> {
-    rid: String,
-    path: &'a str,
-    head: bool,
+pub(crate) struct Ctx<'a> {
+    pub rid: String,
+    pub path: &'a str,
+    pub head: bool,
 }
 
 pub async fn handle(app: Arc<App>, req: Request<Incoming>) -> Resp {
@@ -91,7 +91,7 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>) -> Resp {
     resp
 }
 
-fn error_response(e: &S3Error, ctx: &Ctx) -> Resp {
+pub(crate) fn error_response(e: &S3Error, ctx: &Ctx) -> Resp {
     if e.status.is_server_error() && e.status != StatusCode::INSUFFICIENT_STORAGE && e.status != StatusCode::NOT_IMPLEMENTED {
         eprintln!("{} {} {}", ctx.rid, e.code, ctx.path);
     }
@@ -114,23 +114,23 @@ fn error_response(e: &S3Error, ctx: &Ctx) -> Resp {
     r
 }
 
-fn xml_response(body: String) -> Resp {
+pub(crate) fn xml_response(body: String) -> Resp {
     let mut r = Response::new(Body::full(body));
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
     r
 }
 
-fn empty(status: StatusCode) -> Resp {
+pub(crate) fn empty(status: StatusCode) -> Resp {
     let mut r = Response::new(Body::Empty);
     *r.status_mut() = status;
     r
 }
 
 /// Query parameters, decoded. Repeated names keep the first value.
-struct Query(Vec<(String, String)>);
+pub(crate) struct Query(Vec<(String, String)>);
 
 impl Query {
-    fn parse(raw: &str) -> Result<Query, S3Error> {
+    pub(crate) fn parse(raw: &str) -> Result<Query, S3Error> {
         let mut v = Vec::new();
         for part in raw.split('&').filter(|p| !p.is_empty()) {
             let (k, val) = part.split_once('=').unwrap_or((part, ""));
@@ -139,15 +139,15 @@ impl Query {
         }
         Ok(Query(v))
     }
-    fn get(&self, name: &str) -> Option<&str> {
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
         self.0.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
-    fn has(&self, name: &str) -> bool {
+    pub(crate) fn has(&self, name: &str) -> bool {
         self.0.iter().any(|(k, _)| k == name)
     }
 }
 
-fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name).and_then(|v| v.to_str().ok())
 }
 
@@ -155,100 +155,180 @@ pub fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY_BYTES && !key.chars().any(|c| c.is_control())
 }
 
-async fn route(app: &Arc<App>, req: Request<Incoming>, ctx: &Ctx<'_>) -> Result<Resp, S3Error> {
-    let raw_query = req.uri().query().unwrap_or("").to_string();
-    let auth = auth::verify(&app.config, req.method().as_str(), ctx.path, &raw_query, req.headers(), now_ms())?;
-    let query = Query::parse(&raw_query)?;
+/// What a request asks for, once it has passed authentication and the access rules. Nodes and the gateway
+/// classify requests with the same code, so both accept and refuse exactly the same things.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    ListBuckets,
+    HeadBucket,
+    Location,
+    Versioning,
+    ListUploads,
+    ListObjects { v2: bool },
+    DeleteObjects,
+    GetObject,
+    HeadObject,
+    ListParts,
+    UploadPart,
+    PutObject,
+    CreateUpload,
+    CompleteUpload,
+    AbortUpload,
+    DeleteObject,
+}
+
+pub(crate) struct Admitted {
+    pub op: Op,
+    pub auth: auth::Auth,
+    pub query: Query,
+    pub bucket: String,
+    pub key: String,
+    /// The key's access to the bucket (`Read` for ListBuckets, which has none).
+    pub access: Access,
+}
+
+fn method_not_allowed() -> S3Error {
+    S3Error::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "The specified method is not allowed against this resource.")
+}
+
+/// Checks a request's signature and access, and works out which operation it is.
+pub(crate) fn admit(config: &Config, method: &Method, raw_path: &str, raw_query: &str, headers: &HeaderMap, now: i64) -> Result<Admitted, S3Error> {
+    let auth = auth::verify(config, method.as_str(), raw_path, raw_query, headers, now)?;
+    let query = Query::parse(raw_query)?;
     if UNSUPPORTED_PARAMS.iter().any(|p| query.has(p)) {
         return Err(S3Error::not_implemented());
     }
     if query.get("versionId").is_some_and(|v| v != "null") {
         return Err(S3Error::not_implemented());
     }
-    let key_cfg = &app.config.keys[&auth.access_key];
+    let key_cfg = &config.keys[&auth.access_key];
 
-    let path = ctx.path.strip_prefix('/').ok_or_else(|| S3Error::new(StatusCode::BAD_REQUEST, "InvalidURI", "Couldn't parse the specified URI."))?;
-    let (bucket_raw, key_raw) = path.split_once('/').unwrap_or((path, ""));
     let bad_uri = || S3Error::new(StatusCode::BAD_REQUEST, "InvalidURI", "Couldn't parse the specified URI.");
+    let path = raw_path.strip_prefix('/').ok_or_else(bad_uri)?;
+    let (bucket_raw, key_raw) = path.split_once('/').unwrap_or((path, ""));
     let bucket = uri_decode(bucket_raw).ok_or_else(bad_uri)?;
     let key = uri_decode(key_raw).ok_or_else(bad_uri)?;
-    let method = req.method().clone();
 
     if bucket.is_empty() {
-        return match method {
-            Method::GET => Ok(list_buckets(app, key_cfg)),
-            _ => Err(S3Error::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "The specified method is not allowed against this resource.")),
+        return match *method {
+            Method::GET => Ok(Admitted { op: Op::ListBuckets, auth, query, bucket, key, access: Access::Read }),
+            _ => Err(method_not_allowed()),
         };
     }
-    if key.is_empty() && matches!(method, Method::PUT | Method::DELETE) {
+    if key.is_empty() && matches!(*method, Method::PUT | Method::DELETE) {
         return Err(S3Error::new(StatusCode::FORBIDDEN, "AccessDenied", "Buckets are set in the server's configuration."));
     }
-    if !app.config.buckets.contains(&bucket) {
+    if !config.buckets.contains(&bucket) {
         return Err(S3Error::no_bucket());
     }
     let access = key_cfg.access(&bucket).ok_or_else(S3Error::access_denied)?;
     // Unfinished uploads are visible only to keys that can write.
-    let need_write = matches!(method, Method::PUT | Method::POST | Method::DELETE) || query.has("uploads") || query.has("uploadId");
+    let need_write = matches!(*method, Method::PUT | Method::POST | Method::DELETE) || query.has("uploads") || query.has("uploadId");
     if need_write && access != Access::ReadWrite {
         return Err(S3Error::access_denied());
     }
     // Presigned links may read and upload single objects (or their parts), nothing more.
-    if auth.presigned && (key.is_empty() || !matches!(method, Method::GET | Method::HEAD | Method::PUT) || (method == Method::GET && query.has("uploadId"))) {
+    if auth.presigned && (key.is_empty() || !matches!(*method, Method::GET | Method::HEAD | Method::PUT) || (*method == Method::GET && query.has("uploadId"))) {
         return Err(S3Error::access_denied());
     }
 
-    if key.is_empty() {
-        return match method {
-            Method::HEAD => Ok(head_bucket(app, access)),
-            Method::GET if query.has("location") => {
-                Ok(xml_response(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<LocationConstraint xmlns=\"{XMLNS}\"/>")))
-            }
-            Method::GET if query.has("versioning") => {
-                Ok(xml_response(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VersioningConfiguration xmlns=\"{XMLNS}\"/>")))
-            }
-            Method::GET if query.has("uploads") => list_uploads(app, &bucket, &query).await,
-            Method::GET if query.get("list-type") == Some("2") => list_objects(app, &bucket, &query, true).await,
-            Method::GET if query.get("list-type").is_none() => list_objects(app, &bucket, &query, false).await,
-            Method::POST if query.has("delete") => delete_objects(app, &bucket, req, &auth).await,
-            Method::GET | Method::POST => Err(S3Error::not_implemented()),
-            _ => Err(S3Error::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "The specified method is not allowed against this resource.")),
-        };
-    }
-    if !valid_key(&key) {
-        return Err(S3Error::new(StatusCode::BAD_REQUEST, "KeyTooLongError", "Keys must be 1 to 1024 bytes of UTF-8 without control characters."));
-    }
-    if req.headers().contains_key("x-amz-copy-source") {
-        return Err(S3Error::not_implemented());
-    }
-    let upload_id = query.get("uploadId");
-    match method {
-        Method::GET | Method::HEAD if query.has("partNumber") => Err(S3Error::not_implemented()),
-        Method::GET if upload_id.is_some() => list_parts(app, &bucket, &key, &query).await,
-        Method::GET | Method::HEAD => get_object(app, &bucket, &key, req.headers(), &query, method == Method::HEAD).await,
-        Method::PUT if upload_id.is_some() || query.has("partNumber") => upload_part(app, &bucket, &key, &query, req, auth).await,
-        Method::PUT => put_object(app, &bucket, &key, req, auth).await,
-        Method::POST if query.has("uploads") => create_upload(app, &bucket, &key, req.headers()).await,
-        Method::POST if upload_id.is_some() => complete_upload(app, &bucket, &key, &query, req, &auth).await,
-        Method::DELETE if upload_id.is_some() => {
-            let id = find_upload(app, &bucket, &key, upload_id.unwrap_or("")).await?.0;
+    let op = if key.is_empty() {
+        match *method {
+            Method::HEAD => Op::HeadBucket,
+            Method::GET if query.has("location") => Op::Location,
+            Method::GET if query.has("versioning") => Op::Versioning,
+            Method::GET if query.has("uploads") => Op::ListUploads,
+            Method::GET if query.get("list-type") == Some("2") => Op::ListObjects { v2: true },
+            Method::GET if query.get("list-type").is_none() => Op::ListObjects { v2: false },
+            Method::POST if query.has("delete") => Op::DeleteObjects,
+            Method::GET | Method::POST => return Err(S3Error::not_implemented()),
+            _ => return Err(method_not_allowed()),
+        }
+    } else {
+        if !valid_key(&key) {
+            return Err(S3Error::new(StatusCode::BAD_REQUEST, "KeyTooLongError", "Keys must be 1 to 1024 bytes of UTF-8 without control characters."));
+        }
+        if headers.contains_key("x-amz-copy-source") {
+            return Err(S3Error::not_implemented());
+        }
+        let upload_id = query.has("uploadId");
+        match *method {
+            Method::GET | Method::HEAD if query.has("partNumber") => return Err(S3Error::not_implemented()),
+            Method::GET if upload_id => Op::ListParts,
+            Method::GET => Op::GetObject,
+            Method::HEAD => Op::HeadObject,
+            Method::PUT if upload_id || query.has("partNumber") => Op::UploadPart,
+            Method::PUT => Op::PutObject,
+            Method::POST if query.has("uploads") => Op::CreateUpload,
+            Method::POST if upload_id => Op::CompleteUpload,
+            Method::DELETE if upload_id => Op::AbortUpload,
+            Method::DELETE => Op::DeleteObject,
+            Method::POST => return Err(S3Error::not_implemented()),
+            _ => return Err(method_not_allowed()),
+        }
+    };
+    Ok(Admitted { op, auth, query, bucket, key, access })
+}
+
+async fn route(app: &Arc<App>, req: Request<Incoming>, ctx: &Ctx<'_>) -> Result<Resp, S3Error> {
+    let raw_query = req.uri().query().unwrap_or("").to_string();
+    let Admitted { op, auth, query, bucket, key, access } = admit(&app.config, req.method(), ctx.path, &raw_query, req.headers(), now_ms())?;
+    match op {
+        Op::ListBuckets => Ok(list_buckets(&app.config, app.started_ms, &auth.access_key)),
+        Op::HeadBucket => Ok(head_bucket(app, access)),
+        Op::Location => Ok(location()),
+        Op::Versioning => Ok(versioning()),
+        Op::ListUploads => list_uploads(app, &bucket, &query).await,
+        Op::ListObjects { v2 } => list_objects(app, &bucket, &query, v2).await,
+        Op::DeleteObjects => delete_objects(app, &bucket, req, &auth).await,
+        Op::ListParts => list_parts(app, &bucket, &key, &query).await,
+        // A writer's HEAD also reports the node's fill level, found or not: a gateway looks for a key on every
+        // node before a write and learns where there's room from the same requests.
+        Op::HeadObject if access == Access::ReadWrite => {
+            let mut r = match get_object(app, &bucket, &key, req.headers(), &query, true).await {
+                Ok(r) => r,
+                Err(e) if e.status == StatusCode::NOT_FOUND => error_response(&e, ctx),
+                Err(e) => return Err(e),
+            };
+            add_usage(app, &mut r);
+            Ok(r)
+        }
+        Op::GetObject | Op::HeadObject => get_object(app, &bucket, &key, req.headers(), &query, op == Op::HeadObject).await,
+        Op::UploadPart => upload_part(app, &bucket, &key, &query, req, auth).await,
+        Op::PutObject => put_object(app, &bucket, &key, req, auth).await,
+        Op::CreateUpload => create_upload(app, &bucket, &key, req.headers()).await,
+        Op::CompleteUpload => complete_upload(app, &bucket, &key, &query, req, &auth).await,
+        Op::AbortUpload => {
+            let id = find_upload(app, &bucket, &key, query.get("uploadId").unwrap_or("")).await?.0;
             app.store.abort_upload(id).await?;
             Ok(empty(StatusCode::NO_CONTENT))
         }
-        Method::DELETE => {
-            app.store.delete(&bucket, vec![key]).await?;
+        Op::DeleteObject => {
+            let if_mtime = match header_str(req.headers(), "x-fillstore-if-mtime") {
+                Some(v) => Some(v.parse::<i64>().map_err(|_| S3Error::invalid_argument("x-fillstore-if-mtime must be a time in milliseconds."))?),
+                None => None,
+            };
+            app.store.delete(&bucket, vec![key], if_mtime).await?;
             Ok(empty(StatusCode::NO_CONTENT))
         }
-        Method::POST => Err(S3Error::not_implemented()),
-        _ => Err(S3Error::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "The specified method is not allowed against this resource.")),
     }
 }
 
-fn list_buckets(app: &App, key: &crate::config::Key) -> Resp {
+pub(crate) fn location() -> Resp {
+    xml_response(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<LocationConstraint xmlns=\"{XMLNS}\"/>"))
+}
+
+pub(crate) fn versioning() -> Resp {
+    xml_response(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VersioningConfiguration xmlns=\"{XMLNS}\"/>"))
+}
+
+pub(crate) fn list_buckets(config: &Config, started_ms: i64, access_key: &str) -> Resp {
+    let key = &config.keys[access_key];
     let mut x = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListAllMyBucketsResult xmlns=\"{XMLNS}\"><Owner><ID>fillstore</ID><DisplayName>fillstore</DisplayName></Owner><Buckets>"
     );
-    for b in app.config.buckets.iter().filter(|b| key.access(b).is_some()) {
-        let _ = write!(x, "<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>", xml_escape(b), iso8601(app.started_ms));
+    for b in config.buckets.iter().filter(|b| key.access(b).is_some()) {
+        let _ = write!(x, "<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>", xml_escape(b), iso8601(started_ms));
     }
     x.push_str("</Buckets></ListAllMyBucketsResult>");
     xml_response(x)
@@ -259,33 +339,42 @@ fn head_bucket(app: &App, access: Access) -> Resp {
     r.headers_mut().insert("x-amz-bucket-region", HeaderValue::from_static("us-east-1"));
     // Writers (such as a gateway) see this node's fill level, for placing new objects.
     if access == Access::ReadWrite {
-        let u = app.store.usage();
-        r.headers_mut().insert("x-fillstore-used", HeaderValue::from(u.used));
-        r.headers_mut().insert("x-fillstore-capacity", HeaderValue::from(u.capacity));
+        add_usage(app, &mut r);
     }
     r
 }
 
+/// The node's fill level, which a gateway uses to place new objects: bytes used, the capacity, and the bytes a
+/// new upload could take now (room under capacity, less uploads in progress, within the disk's free space).
 fn add_usage(app: &App, r: &mut Resp) {
     let u = app.store.usage();
-    r.headers_mut().insert("x-fillstore-used", HeaderValue::from(u.used));
-    r.headers_mut().insert("x-fillstore-capacity", HeaderValue::from(u.capacity));
+    let h = r.headers_mut();
+    h.insert("x-fillstore-used", HeaderValue::from(u.used));
+    h.insert("x-fillstore-capacity", HeaderValue::from(u.capacity));
+    h.insert("x-fillstore-available", HeaderValue::from(app.store.available()));
+    if let Some(id) = &app.config.node_id {
+        h.insert("x-fillstore-node", HeaderValue::from_str(id).expect("node ids are checked to be plain ASCII"));
+    }
 }
 
-async fn list_objects(app: &App, bucket: &str, q: &Query, v2: bool) -> Result<Resp, S3Error> {
+/// A ListObjects (V1 or V2) request's parameters, checked.
+pub(crate) struct ListParams<'a> {
+    pub v2: bool,
+    pub prefix: &'a str,
+    pub delimiter: &'a str,
+    pub max: usize,
+    pub url: bool,
+    pub token: Option<&'a str>,
+    pub start_after: Option<&'a str>,
+    /// Where the listing starts: after this key or common prefix.
+    pub after: String,
+}
+
+pub(crate) fn list_params(q: &Query, v2: bool) -> Result<ListParams<'_>, S3Error> {
     let prefix = q.get("prefix").unwrap_or("");
     let delimiter = q.get("delimiter").unwrap_or("");
-    let max = match q.get("max-keys") {
-        Some(m) => {
-            m.parse::<i64>().ok().filter(|m| *m >= 0).ok_or_else(|| S3Error::invalid_argument("max-keys must be a non-negative integer."))?.min(1000) as usize
-        }
-        None => 1000,
-    };
-    let url = match q.get("encoding-type") {
-        None => false,
-        Some("url") => true,
-        Some(_) => return Err(S3Error::invalid_argument("Invalid Encoding Method specified in Request")),
-    };
+    let max = max_param(q, "max-keys")?;
+    let url = encoding_type(q)?;
     if prefix.len() > MAX_KEY_BYTES || delimiter.len() > MAX_KEY_BYTES {
         return Err(S3Error::invalid_argument("prefix and delimiter are limited to 1024 bytes."));
     }
@@ -305,59 +394,89 @@ async fn list_objects(app: &App, bucket: &str, q: &Query, v2: bool) -> Result<Re
     } else {
         q.get("marker").unwrap_or("").to_string()
     };
-    let listing = if max == 0 {
-        crate::store::Listing { objects: vec![], prefixes: vec![], truncated: false, last: None }
-    } else {
-        app.store.list(bucket, prefix, delimiter, &after, max).await?
-    };
-    let enc = |s: &str| if url { uri_encode(s, true) } else { xml_escape(s) };
-    let mut x = String::with_capacity(256 + listing.objects.len() * 200);
+    Ok(ListParams { v2, prefix, delimiter, max, url, token, start_after: q.get("start-after"), after })
+}
+
+fn encoding_type(q: &Query) -> Result<bool, S3Error> {
+    match q.get("encoding-type") {
+        None => Ok(false),
+        Some("url") => Ok(true),
+        Some(_) => Err(S3Error::invalid_argument("Invalid Encoding Method specified in Request")),
+    }
+}
+
+/// One object in a listing.
+pub(crate) struct ObjectRow<'a> {
+    pub key: &'a str,
+    pub mtime: i64,
+    pub etag: String,
+    pub size: u64,
+}
+
+/// Writes a ListObjects result. Nodes and the gateway both use this, so their output is identical.
+pub(crate) fn list_xml(bucket: &str, p: &ListParams, objects: &[ObjectRow], prefixes: &[&str], truncated: bool, last: Option<&str>) -> Resp {
+    let enc = |s: &str| if p.url { uri_encode(s, true) } else { xml_escape(s) };
+    let mut x = String::with_capacity(256 + objects.len() * 200);
     let root = "ListBucketResult";
-    let _ =
-        write!(x, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<{root} xmlns=\"{XMLNS}\"><Name>{}</Name><Prefix>{}</Prefix>", xml_escape(bucket), enc(prefix));
-    if v2 {
-        let _ = write!(x, "<KeyCount>{}</KeyCount>", listing.objects.len() + listing.prefixes.len());
-        if let Some(t) = token {
+    let _ = write!(
+        x,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<{root} xmlns=\"{XMLNS}\"><Name>{}</Name><Prefix>{}</Prefix>",
+        xml_escape(bucket),
+        enc(p.prefix)
+    );
+    if p.v2 {
+        let _ = write!(x, "<KeyCount>{}</KeyCount>", objects.len() + prefixes.len());
+        if let Some(t) = p.token {
             let _ = write!(x, "<ContinuationToken>{}</ContinuationToken>", xml_escape(t));
         }
-        if let Some(sa) = q.get("start-after") {
+        if let Some(sa) = p.start_after {
             let _ = write!(x, "<StartAfter>{}</StartAfter>", enc(sa));
         }
     } else {
-        let _ = write!(x, "<Marker>{}</Marker>", enc(&after));
+        let _ = write!(x, "<Marker>{}</Marker>", enc(&p.after));
     }
-    let _ = write!(x, "<MaxKeys>{max}</MaxKeys>");
-    if !delimiter.is_empty() {
-        let _ = write!(x, "<Delimiter>{}</Delimiter>", enc(delimiter));
+    let _ = write!(x, "<MaxKeys>{}</MaxKeys>", p.max);
+    if !p.delimiter.is_empty() {
+        let _ = write!(x, "<Delimiter>{}</Delimiter>", enc(p.delimiter));
     }
-    if url {
+    if p.url {
         x.push_str("<EncodingType>url</EncodingType>");
     }
-    let _ = write!(x, "<IsTruncated>{}</IsTruncated>", listing.truncated);
-    if listing.truncated
-        && let Some(last) = &listing.last
-    {
-        if v2 {
+    let _ = write!(x, "<IsTruncated>{truncated}</IsTruncated>");
+    if truncated && let Some(last) = last {
+        if p.v2 {
             let _ = write!(x, "<NextContinuationToken>{}</NextContinuationToken>", B64URL.encode(last));
         } else {
             let _ = write!(x, "<NextMarker>{}</NextMarker>", enc(last));
         }
     }
-    for (key, m) in &listing.objects {
+    for o in objects {
         let _ = write!(
             x,
             "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
-            enc(key),
-            iso8601(m.mtime),
-            xml_escape(&m.etag()),
-            m.size
+            enc(o.key),
+            iso8601(o.mtime),
+            xml_escape(&o.etag),
+            o.size
         );
     }
-    for p in &listing.prefixes {
+    for p in prefixes {
         let _ = write!(x, "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>", enc(p));
     }
     let _ = write!(x, "</{root}>");
-    Ok(xml_response(x))
+    xml_response(x)
+}
+
+async fn list_objects(app: &App, bucket: &str, q: &Query, v2: bool) -> Result<Resp, S3Error> {
+    let p = list_params(q, v2)?;
+    let listing = if p.max == 0 {
+        crate::store::Listing { objects: vec![], prefixes: vec![], truncated: false, last: None }
+    } else {
+        app.store.list(bucket, p.prefix, p.delimiter, &p.after, p.max).await?
+    };
+    let objects: Vec<ObjectRow> = listing.objects.iter().map(|(k, m)| ObjectRow { key: k, mtime: m.mtime, etag: m.etag(), size: m.size }).collect();
+    let prefixes: Vec<&str> = listing.prefixes.iter().map(String::as_str).collect();
+    Ok(list_xml(bucket, &p, &objects, &prefixes, listing.truncated, listing.last.as_deref()))
 }
 
 /// A single `bytes=` range, resolved against the object size into an inclusive start and end.
@@ -448,6 +567,8 @@ async fn get_object(app: &App, bucket: &str, key: &str, req_h: &HeaderMap, q: &Q
     h.insert(header::ETAG, HeaderValue::from_str(&etag).expect("etags are hex"));
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     set(h, "last-modified", &http_date(meta.mtime))?;
+    // Last-Modified has whole seconds; a gateway picks the newest of two copies by this.
+    h.insert("x-fillstore-mtime", HeaderValue::from(meta.mtime));
     set(h, "content-type", if meta.content_type.is_empty() { "binary/octet-stream" } else { &meta.content_type })?;
     for (n, v) in &meta.headers {
         set(h, n, v)?;
@@ -529,7 +650,7 @@ fn declared_length(h: &HeaderMap, name: &str) -> Result<Option<u64>, S3Error> {
 }
 
 /// Reads the request body frame by frame, dropping a sender that stalls.
-async fn next_chunk(body: &mut Incoming) -> Result<Option<Bytes>, S3Error> {
+pub(crate) async fn next_chunk(body: &mut Incoming) -> Result<Option<Bytes>, S3Error> {
     loop {
         let frame = tokio::time::timeout(BODY_IDLE, std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx))).await.map_err(|_| {
             S3Error::new(
@@ -553,7 +674,7 @@ async fn next_chunk(body: &mut Incoming) -> Result<Option<Bytes>, S3Error> {
 }
 
 /// The body's length as the client declared it: (bytes on the wire if known, bytes of content).
-fn body_size(h: &HeaderMap, auth: &auth::Auth, max: u64) -> Result<(Option<u64>, u64), S3Error> {
+pub(crate) fn body_size(h: &HeaderMap, auth: &auth::Auth, max: u64) -> Result<(Option<u64>, u64), S3Error> {
     let chunked = matches!(auth.payload, Payload::Chunked { .. });
     // An aws-chunked body may come with HTTP chunked transfer and no Content-Length; its decoded length is what counts.
     let wire_len = declared_length(h, "content-length")?;
@@ -782,7 +903,7 @@ async fn delete_objects(app: &App, bucket: &str, req: Request<Incoming>, auth: &
     let buf = read_xml_body(&parts.headers, &mut body, auth, true).await?;
     let (keys, quiet) = parse_delete(&buf)?;
     let (valid, invalid): (Vec<String>, Vec<String>) = keys.into_iter().partition(|k| valid_key(k));
-    app.store.delete(bucket, valid.clone()).await?;
+    app.store.delete(bucket, valid.clone(), None).await?;
     let mut x = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<DeleteResult xmlns=\"{XMLNS}\">");
     if !quiet {
         for k in &valid {
@@ -851,7 +972,7 @@ async fn create_upload(app: &App, bucket: &str, key: &str, h: &HeaderMap) -> Res
     Ok(r)
 }
 
-fn part_number(q: &Query) -> Result<u16, S3Error> {
+pub(crate) fn part_number(q: &Query) -> Result<u16, S3Error> {
     q.get("partNumber")
         .and_then(|n| n.parse::<u16>().ok())
         .filter(|n| (1..=multipart::MAX_PARTS).contains(n))
@@ -993,20 +1114,81 @@ async fn list_parts(app: &App, bucket: &str, key: &str, q: &Query) -> Result<Res
     Ok(xml_response(x))
 }
 
-async fn list_uploads(app: &App, bucket: &str, q: &Query) -> Result<Resp, S3Error> {
+/// A ListMultipartUploads request's parameters, checked.
+pub(crate) struct UploadsParams<'a> {
+    pub prefix: &'a str,
+    pub delimiter: &'a str,
+    pub key_marker: &'a str,
+    pub id_marker: &'a str,
+    pub max: usize,
+    pub url: bool,
+}
+
+pub(crate) fn uploads_params(q: &Query) -> Result<UploadsParams<'_>, S3Error> {
     let prefix = q.get("prefix").unwrap_or("");
     let delimiter = q.get("delimiter").unwrap_or("");
     let key_marker = q.get("key-marker").unwrap_or("");
     let id_marker = q.get("upload-id-marker").filter(|_| !key_marker.is_empty()).unwrap_or("");
     let max = max_param(q, "max-uploads")?;
-    let url = match q.get("encoding-type") {
-        None => false,
-        Some("url") => true,
-        Some(_) => return Err(S3Error::invalid_argument("Invalid Encoding Method specified in Request")),
-    };
+    let url = encoding_type(q)?;
     if prefix.len() > MAX_KEY_BYTES || delimiter.len() > MAX_KEY_BYTES {
         return Err(S3Error::invalid_argument("prefix and delimiter are limited to 1024 bytes."));
     }
+    Ok(UploadsParams { prefix, delimiter, key_marker, id_marker, max, url })
+}
+
+/// One unfinished upload in a listing.
+pub(crate) struct UploadRow<'a> {
+    pub key: &'a str,
+    pub id: &'a str,
+    pub initiated: i64,
+    /// The checksum algorithm's name and the checksum type, if the upload has one.
+    pub checksum: Option<(String, String)>,
+}
+
+/// Writes a ListMultipartUploads result. `next` is the key and upload id to continue after, when truncated.
+pub(crate) fn uploads_xml(bucket: &str, p: &UploadsParams, uploads: &[UploadRow], prefixes: &[&str], truncated: bool, next: Option<(&str, &str)>) -> Resp {
+    let enc = |s: &str| if p.url { uri_encode(s, true) } else { xml_escape(s) };
+    let mut x = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListMultipartUploadsResult xmlns=\"{XMLNS}\"><Bucket>{}</Bucket><KeyMarker>{}</KeyMarker><UploadIdMarker>{}</UploadIdMarker>",
+        xml_escape(bucket),
+        enc(p.key_marker),
+        xml_escape(p.id_marker)
+    );
+    if truncated && let Some((k, i)) = next {
+        let _ = write!(x, "<NextKeyMarker>{}</NextKeyMarker><NextUploadIdMarker>{}</NextUploadIdMarker>", enc(k), xml_escape(i));
+    }
+    let _ = write!(x, "<Prefix>{}</Prefix>", enc(p.prefix));
+    if !p.delimiter.is_empty() {
+        let _ = write!(x, "<Delimiter>{}</Delimiter>", enc(p.delimiter));
+    }
+    if p.url {
+        x.push_str("<EncodingType>url</EncodingType>");
+    }
+    let _ = write!(x, "<MaxUploads>{}</MaxUploads><IsTruncated>{truncated}</IsTruncated>", p.max);
+    for u in uploads {
+        let _ = write!(
+            x,
+            "<Upload><Key>{}</Key><UploadId>{}</UploadId><Initiator><ID>fillstore</ID><DisplayName>fillstore</DisplayName></Initiator><Owner><ID>fillstore</ID><DisplayName>fillstore</DisplayName></Owner><StorageClass>STANDARD</StorageClass><Initiated>{}</Initiated>",
+            enc(u.key),
+            xml_escape(u.id),
+            iso8601(u.initiated)
+        );
+        if let Some((alg, kind)) = &u.checksum {
+            let _ = write!(x, "<ChecksumAlgorithm>{}</ChecksumAlgorithm><ChecksumType>{}</ChecksumType>", xml_escape(alg), xml_escape(kind));
+        }
+        x.push_str("</Upload>");
+    }
+    for p in prefixes {
+        let _ = write!(x, "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>", enc(p));
+    }
+    x.push_str("</ListMultipartUploadsResult>");
+    xml_response(x)
+}
+
+async fn list_uploads(app: &App, bucket: &str, q: &Query) -> Result<Resp, S3Error> {
+    let p = uploads_params(q)?;
+    let (prefix, delimiter, key_marker, id_marker, max) = (p.prefix, p.delimiter, p.key_marker, p.id_marker, p.max);
     let node = app.config.node_id.as_deref();
     let all = app.store.list_uploads(bucket, prefix).await?;
     let (mut uploads, mut prefixes, mut truncated) = (Vec::new(), Vec::<String>::new(), false);
@@ -1045,42 +1227,17 @@ async fn list_uploads(app: &App, bucket: &str, q: &Query) -> Result<Resp, S3Erro
             }
         }
     }
-    let enc = |s: &str| if url { uri_encode(s, true) } else { xml_escape(s) };
-    let mut x = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListMultipartUploadsResult xmlns=\"{XMLNS}\"><Bucket>{}</Bucket><KeyMarker>{}</KeyMarker><UploadIdMarker>{}</UploadIdMarker>",
-        xml_escape(bucket),
-        enc(key_marker),
-        xml_escape(id_marker)
-    );
-    if truncated && let Some((k, i)) = &last {
-        let _ = write!(x, "<NextKeyMarker>{}</NextKeyMarker><NextUploadIdMarker>{}</NextUploadIdMarker>", enc(k), xml_escape(i));
-    }
-    let _ = write!(x, "<Prefix>{}</Prefix>", enc(prefix));
-    if !delimiter.is_empty() {
-        let _ = write!(x, "<Delimiter>{}</Delimiter>", enc(delimiter));
-    }
-    if url {
-        x.push_str("<EncodingType>url</EncodingType>");
-    }
-    let _ = write!(x, "<MaxUploads>{max}</MaxUploads><IsTruncated>{truncated}</IsTruncated>");
-    for (sid, info) in uploads {
-        let _ = write!(
-            x,
-            "<Upload><Key>{}</Key><UploadId>{sid}</UploadId><Initiator><ID>fillstore</ID><DisplayName>fillstore</DisplayName></Initiator><Owner><ID>fillstore</ID><DisplayName>fillstore</DisplayName></Owner><StorageClass>STANDARD</StorageClass><Initiated>{}</Initiated>",
-            enc(&info.key),
-            iso8601(info.created)
-        );
-        if let Some(a) = info.new.checksum_algorithm {
-            let _ =
-                write!(x, "<ChecksumAlgorithm>{}</ChecksumAlgorithm><ChecksumType>{}</ChecksumType>", algorithm_name(a), checksum_type_name(info.full_object));
-        }
-        x.push_str("</Upload>");
-    }
-    for p in &prefixes {
-        let _ = write!(x, "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>", enc(p));
-    }
-    x.push_str("</ListMultipartUploadsResult>");
-    Ok(xml_response(x))
+    let rows: Vec<UploadRow> = uploads
+        .iter()
+        .map(|(sid, info)| UploadRow {
+            key: &info.key,
+            id: sid,
+            initiated: info.created,
+            checksum: info.new.checksum_algorithm.map(|a| (algorithm_name(a), checksum_type_name(info.full_object).to_string())),
+        })
+        .collect();
+    let prefixes: Vec<&str> = prefixes.iter().map(String::as_str).collect();
+    Ok(uploads_xml(bucket, &p, &rows, &prefixes, truncated, last.as_ref().map(|(k, i)| (k.as_str(), i.as_str()))))
 }
 
 #[cfg(test)]
@@ -1093,13 +1250,13 @@ pub fn parse_complete_for_tests(body: &[u8]) -> bool {
     parse_complete(body).is_ok()
 }
 
-fn malformed() -> S3Error {
+pub(crate) fn malformed() -> S3Error {
     S3Error::new(StatusCode::BAD_REQUEST, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema.")
 }
 
 /// Walks a small XML document, calling `on_end` with the element path and text at each closing tag. quick-xml
 /// never expands DTD entities, and a DOCTYPE is refused outright, so entity bombs and external entities can't apply.
-fn walk_xml(body: &[u8], max_depth: usize, mut on_end: impl FnMut(&[&[u8]], &mut String) -> Result<(), S3Error>) -> Result<(), S3Error> {
+pub(crate) fn walk_xml(body: &[u8], max_depth: usize, mut on_end: impl FnMut(&[&[u8]], &mut String) -> Result<(), S3Error>) -> Result<(), S3Error> {
     use quick_xml::Reader;
     use quick_xml::events::Event;
     let mut r = Reader::from_reader(body);

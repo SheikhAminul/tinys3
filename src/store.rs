@@ -448,9 +448,22 @@ impl Store {
     }
 
     /// Deletes keys in one transaction, returning how many existed. Missing keys aren't an error, as in S3.
-    pub async fn delete(self: &Arc<Self>, bucket: &str, keys: Vec<String>) -> Result<usize, S3Error> {
+    /// With `if_mtime`, a key is deleted only if its copy was written at exactly that time: a gateway removing
+    /// an old copy must never remove a newer one written since it looked.
+    pub async fn delete(self: &Arc<Self>, bucket: &str, keys: Vec<String>, if_mtime: Option<i64>) -> Result<usize, S3Error> {
         let keys = keys.iter().map(|k| index_key(bucket, k)).collect();
-        self.submit(|reply| Op::Delete { keys, reply }).await
+        self.submit(|reply| Op::Delete { keys, if_mtime, reply }).await
+    }
+
+    /// Bytes a new upload could take now: the lower of the room under capacity and the disk's free space
+    /// above `min_free`.
+    pub fn available(&self) -> u64 {
+        let used = self.shared.used.load(Ordering::Acquire).saturating_add(self.reserved.load(Ordering::Acquire));
+        let room = self.capacity.saturating_sub(used);
+        match disk_free(&self.shared.root) {
+            Ok(free) => room.min(free.saturating_sub(self.min_free)),
+            Err(_) => 0,
+        }
     }
 
     /// Lists keys in `bucket` in byte order, starting after `after`, keeping those with `prefix`, grouping by
@@ -565,7 +578,7 @@ pub(crate) type Reply<T> = oneshot::Sender<Result<T, S3Error>>;
 /// A change to the index. The writer applies waiting changes together and replies after the commit.
 pub(crate) enum Op {
     Put { key: Vec<u8>, meta: Meta, if_none_match: bool, reply: Reply<()> },
-    Delete { keys: Vec<Vec<u8>>, reply: Reply<usize> },
+    Delete { keys: Vec<Vec<u8>>, if_mtime: Option<i64>, reply: Reply<usize> },
     Multipart(crate::multipart::Op),
 }
 
@@ -720,7 +733,7 @@ fn apply_op(w: &WriteTransaction, b: &mut Batch, op: Op) -> Applied {
             Ok(r) => Ok(later(reply, r)),
             Err(Fatal(e)) => Err((e, later(reply, Err(S3Error::internal())))),
         },
-        Op::Delete { keys, reply } => match delete(w, b, &keys) {
+        Op::Delete { keys, if_mtime, reply } => match delete(w, b, &keys, if_mtime) {
             Ok(n) => Ok(later(reply, Ok(n))),
             Err(e) => Err((e, later(reply, Err(S3Error::internal())))),
         },
@@ -769,10 +782,16 @@ pub(crate) fn put(w: &WriteTransaction, b: &mut Batch, key: &[u8], meta: &Meta, 
     Ok(Ok(()))
 }
 
-fn delete(w: &WriteTransaction, b: &mut Batch, keys: &[Vec<u8>]) -> Result<usize, S3Error> {
+fn delete(w: &WriteTransaction, b: &mut Batch, keys: &[Vec<u8>], if_mtime: Option<i64>) -> Result<usize, S3Error> {
     let mut t = w.open_table(OBJECTS).map_err(db_err("index"))?;
     let mut n = 0;
     for key in keys {
+        if let Some(want) = if_mtime {
+            let current = t.get(key.as_slice()).map_err(db_err("index"))?.and_then(|v| Meta::decode(v.value()));
+            if current.is_none_or(|m| m.mtime != want) {
+                continue;
+            }
+        }
         if let Some(v) = t.remove(key.as_slice()).map_err(db_err("index"))? {
             let m = Meta::decode(v.value()).ok_or_else(|| internal("index", "unreadable entry"))?;
             b.used = b.used.saturating_sub(m.size);
@@ -1132,7 +1151,10 @@ mod tests {
         up.write(b"x").await.unwrap();
         let r = s.commit(up, "b", "k0", NewObject { content_type: String::new(), checksum_algorithm: None, headers: vec![] }, None, true).await;
         assert_eq!(r.unwrap_err().code, "PreconditionFailed");
-        assert_eq!(s.delete("b", (0..16).map(|i| format!("k{i}")).collect()).await.unwrap(), 16);
+        let m = s.head("b", "k0").await.unwrap().unwrap();
+        assert_eq!(s.delete("b", vec!["k0".into()], Some(m.mtime + 1)).await.unwrap(), 0);
+        assert_eq!(s.delete("b", vec!["k0".into()], Some(m.mtime)).await.unwrap(), 1);
+        assert_eq!(s.delete("b", (1..16).map(|i| format!("k{i}")).collect(), None).await.unwrap(), 15);
         assert_eq!(s.usage().used, 0);
         assert_eq!(files(&dir.join("objects")), 0);
         s.close();

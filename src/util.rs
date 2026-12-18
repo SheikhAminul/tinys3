@@ -100,6 +100,31 @@ pub fn http_date(ms: i64) -> String {
     format!("{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT", DAYS[p.wd], p.d, MONTHS[p.mo as usize - 1], p.y, p.h, p.mi, p.s)
 }
 
+/// `20261218T060957Z`, the basic format SigV4 signs.
+pub fn amz_date(ms: i64) -> String {
+    let p = parts(ms);
+    format!("{:04}{:02}{:02}T{:02}{:02}{:02}Z", p.y, p.mo, p.d, p.h, p.mi, p.s)
+}
+
+/// Parses `2026-12-18T06:09:57.123Z` as listings write it (the milliseconds may be left out) into milliseconds.
+pub fn parse_iso8601(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || !s.ends_with('Z') {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r).filter(|t| t.bytes().all(|c| c.is_ascii_digit())).and_then(|t| t.parse::<i64>().ok());
+    let (y, mo, d, h, mi, se) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    let ms = match &s[19..s.len() - 1] {
+        "" => 0,
+        f if f.len() == 4 && f.starts_with('.') => n(20..23)?,
+        _ => return None,
+    };
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    Some((days_from_civil(y, mo as u32, d as u32) * 86_400 + h * 3600 + mi * 60 + se) * 1000 + ms)
+}
+
 /// Parses an AWS basic-format time, `20261218T060957Z`, into milliseconds.
 pub fn parse_amz_date(s: &str) -> Option<i64> {
     let b = s.as_bytes();
@@ -194,6 +219,13 @@ mod tests {
         assert_eq!(parse_amz_date("20130524T000000"), None);
         assert_eq!(parse_amz_date("20131324T000000Z"), None);
         assert_eq!(iso8601(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(amz_date(ms + 61_500), "20130524T000101Z");
+        for t in [0, ms, ms + 5, 1_766_000_000_999] {
+            assert_eq!(parse_iso8601(&iso8601(t)), Some(t));
+        }
+        assert_eq!(parse_iso8601("2013-05-24T00:00:00Z"), Some(ms));
+        assert_eq!(parse_iso8601("2013-05-24T00:00:00.5Z"), None);
+        assert_eq!(parse_iso8601("2013-05-24 00:00:00.000Z"), None);
     }
 
     #[test]
