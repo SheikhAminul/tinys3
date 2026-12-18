@@ -909,7 +909,7 @@ impl UpEntry {
     }
 }
 
-fn parse_uploads(body: &[u8]) -> Result<NodeUploads, S3Error> {
+pub(crate) fn parse_uploads(body: &[u8]) -> Result<NodeUploads, S3Error> {
     let mut l = NodeUploads::default();
     let mut cur = Up::default();
     let (mut alg, mut kind) = (None, None);

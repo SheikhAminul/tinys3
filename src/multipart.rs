@@ -480,7 +480,7 @@ impl Store {
         .map_err(|e| internal("index task", e))?
     }
 
-    /// Unfinished uploads in `bucket` whose keys start with `prefix`, sorted by key, then start time and id.
+    /// Unfinished uploads in `bucket` whose keys start with `prefix`, sorted by key, then id.
     pub async fn list_uploads(self: &Arc<Self>, bucket: &str, prefix: &str) -> Result<Vec<([u8; 16], UploadInfo)>, S3Error> {
         let shared = self.shared.clone();
         let (bucket, prefix) = (bucket.to_string(), prefix.to_string());
@@ -498,7 +498,8 @@ impl Store {
                     out.push((id, info));
                 }
             }
-            out.sort_by(|a, b| a.1.key.cmp(&b.1.key).then(a.1.created.cmp(&b.1.created)).then(a.0.cmp(&b.0)));
+            // Upload id order within a key, as upload-id-marker continues by id (and the gateway merges by id).
+            out.sort_by(|a, b| a.1.key.cmp(&b.1.key).then(a.0.cmp(&b.0)));
             Ok(out)
         })
         .await

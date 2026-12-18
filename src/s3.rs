@@ -1400,6 +1400,45 @@ mod tests {
         assert!(parse_delete(b"not xml").is_err());
     }
 
+    /// Paging by key and upload id marker reaches every upload, whatever order the uploads were started in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upload_listing_pages_reach_every_upload() {
+        let mut r = [0u8; 8];
+        crate::util::random(&mut r);
+        let dir = std::env::temp_dir().join(format!("fillstore-ul-{}", crate::util::hex(&r)));
+        let config = Config::parse(&format!(
+            "listen = \"127.0.0.1:1\"\ndata_dir = \"{}\"\ncapacity = \"1GB\"\nnode_id = \"n1\"\nbuckets = [\"bbb\"]\n[[keys]]\naccess_key = \"AKIAIOSFODNN7EXAMPLE\"\nsecret_key = \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"\nread_write = [\"bbb\"]\n",
+            dir.display()
+        ))
+        .unwrap();
+        let opts = crate::store::Options { capacity: 1 << 30, min_free: 0, index_cache: 1 << 20, max_uploads: 100, upload_expiry_ms: 86_400_000 };
+        let store = Store::open(&dir, opts).unwrap();
+        let app = App { config, store: store.clone(), started_ms: 0 };
+        let mut ids = Vec::new();
+        for i in 0..12 {
+            let new = NewObject { content_type: String::new(), checksum_algorithm: None, headers: vec![] };
+            let info = UploadInfo { bucket: "bbb".into(), key: if i < 10 { "k".into() } else { format!("k{i}") }, created: 1000 - i, new, full_object: false };
+            ids.push(multipart::format_id(Some("n1"), &store.create_upload(info).await.unwrap()));
+        }
+        let mut seen = Vec::new();
+        let mut q = "uploads&max-uploads=1".to_string();
+        for _ in 0..20 {
+            let resp = list_uploads(&app, "bbb", &Query::parse(&q).unwrap()).await.unwrap();
+            let Body::Full(Some(xml)) = resp.into_body() else { panic!("no listing") };
+            let l = crate::gateway::parse_uploads(&xml).unwrap();
+            seen.extend(l.uploads.iter().map(|u| u.id.clone()));
+            match l.next {
+                Some((k, i)) if l.truncated => q = format!("uploads&max-uploads=1&key-marker={k}&upload-id-marker={i}"),
+                _ => break,
+            }
+        }
+        seen.sort();
+        ids.sort();
+        assert_eq!(seen, ids);
+        store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn keys() {
         assert!(valid_key("a/b/c.txt"));
