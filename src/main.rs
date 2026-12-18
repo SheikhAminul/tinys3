@@ -258,9 +258,18 @@ where
     if *stop.borrow() {
         return;
     }
-    let svc = service_fn(move |req| {
+    let svc = service_fn(move |req: Request<Incoming>| {
         let app = app.clone();
-        async move { Ok::<_, std::convert::Infallible>(app.call(req).await) }
+        let has_body = !hyper::body::Body::is_end_stream(req.body());
+        async move {
+            let mut resp = app.call(req).await;
+            // A refusal may come before the body is read, and then the connection can't carry another request:
+            // say so, or a client may send its next request on it and get no answer.
+            if has_body && (resp.status().is_client_error() || resp.status().is_server_error()) {
+                resp.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close"));
+            }
+            Ok::<_, std::convert::Infallible>(resp)
+        }
     });
     let conn = http1::Builder::new()
         .timer(TokioTimer::new())
@@ -398,6 +407,54 @@ mod robustness {
             let q = String::from_utf8_lossy(&rng.bytes(n, b"X-Amz-Signature=&%2F0aZ")).into_owned();
             let _ = crate::auth::verify(&config, "GET", "/bbb/k%2", &q, &h, 1_369_353_600_000);
             let _ = crate::auth::verify(&config, "GET", "/bbb/k", "", &h, 1_369_353_600_000);
+        }
+    }
+}
+
+#[cfg(test)]
+mod connection {
+    use super::*;
+
+    /// Refuses every request at once, without reading its body, as a node does when it has no room.
+    struct Refuser(config::Config);
+
+    impl Handler for Refuser {
+        type Body = body::Body;
+        fn config(&self) -> &config::Config {
+            &self.0
+        }
+        async fn call(self: Arc<Self>, req: Request<Incoming>) -> Response<body::Body> {
+            let status = if req.uri().path() == "/fail" { hyper::StatusCode::INSUFFICIENT_STORAGE } else { hyper::StatusCode::OK };
+            let mut r = Response::new(body::Body::full("refused"));
+            *r.status_mut() = status;
+            r
+        }
+    }
+
+    /// The server can't keep a connection whose request body it never read, so it must say it closes it: a client
+    /// that put the connection back in its pool would see its next request on it fail with no answer.
+    #[tokio::test]
+    async fn early_answer_to_a_body_says_the_connection_closes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cfg = config::Config::parse(
+            "listen = \"127.0.0.1:1\"\ndata_dir = \"/nonexistent\"\ncapacity = \"1MB\"\nbuckets = [\"tare\"]\n\
+             [[keys]]\naccess_key = \"TESTACCESSKEY0001\"\nsecret_key = \"testsecretkey-0123456789abcdefghijklmn\"\nread_write = [\"tare\"]\n",
+        )
+        .unwrap();
+        let app = Arc::new(Refuser(cfg));
+        for (path, body, closes) in [("/fail", 1_000_000, true), ("/fail", 0, false), ("/ok", 1_000_000, false)] {
+            let (mut client, server) = tokio::io::duplex(1 << 16);
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            tokio::spawn(serve_connection(app.clone(), server, stop_rx));
+            let head = format!("PUT {path} HTTP/1.1\r\nhost: a\r\ncontent-length: {body}\r\n\r\n");
+            client.write_all(head.as_bytes()).await.unwrap();
+            if body > 0 {
+                client.write_all(&[b'x'; 1000]).await.unwrap();
+            }
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await.unwrap().unwrap();
+            let answer = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert_eq!(answer.contains("connection: close"), closes, "{path} with {body} bytes: {answer}");
         }
     }
 }
