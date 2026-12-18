@@ -480,7 +480,7 @@ async fn list_objects(app: &App, bucket: &str, q: &Query, v2: bool) -> Result<Re
 }
 
 /// A single `bytes=` range, resolved against the object size into an inclusive start and end.
-fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
+pub(crate) fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
     let Some(spec) = v.trim().strip_prefix("bytes=") else { return Ok(None) };
     if spec.contains(',') {
         return Ok(None); // Multiple ranges: S3 ignores the header and returns the whole object.
@@ -1186,7 +1186,7 @@ pub(crate) fn uploads_xml(bucket: &str, p: &UploadsParams, uploads: &[UploadRow]
     xml_response(x)
 }
 
-async fn list_uploads(app: &App, bucket: &str, q: &Query) -> Result<Resp, S3Error> {
+pub(crate) async fn list_uploads(app: &App, bucket: &str, q: &Query) -> Result<Resp, S3Error> {
     let p = uploads_params(q)?;
     let (prefix, delimiter, key_marker, id_marker, max) = (p.prefix, p.delimiter, p.key_marker, p.id_marker, p.max);
     let node = app.config.node_id.as_deref();
@@ -1310,7 +1310,7 @@ pub(crate) fn walk_xml(body: &[u8], max_depth: usize, mut on_end: impl FnMut(&[&
 }
 
 /// Parses a DeleteObjects body.
-fn parse_delete(body: &[u8]) -> Result<(Vec<String>, bool), S3Error> {
+pub(crate) fn parse_delete(body: &[u8]) -> Result<(Vec<String>, bool), S3Error> {
     let (mut keys, mut quiet) = (Vec::new(), false);
     walk_xml(body, 5, |p, text| {
         match p {
@@ -1332,7 +1332,7 @@ fn parse_delete(body: &[u8]) -> Result<(Vec<String>, bool), S3Error> {
 }
 
 /// Parses a CompleteMultipartUpload body into the parts it names.
-fn parse_complete(body: &[u8]) -> Result<Vec<multipart::WantedPart>, S3Error> {
+pub(crate) fn parse_complete(body: &[u8]) -> Result<Vec<multipart::WantedPart>, S3Error> {
     let mut parts = Vec::new();
     let mut cur: Option<multipart::WantedPart> = None;
     walk_xml(body, 4, |p, text| {

@@ -9,6 +9,8 @@ mod client;
 mod config;
 mod error;
 mod gateway;
+#[cfg(test)]
+mod hardening;
 mod multipart;
 mod s3;
 mod store;

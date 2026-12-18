@@ -37,7 +37,7 @@ pub struct UploadInfo {
 }
 
 impl UploadInfo {
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut b = Vec::new();
         put_str(&mut b, &self.bucket);
         put_str(&mut b, &self.key);
@@ -76,7 +76,7 @@ pub struct PartInfo {
 }
 
 impl PartInfo {
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(64);
         b.extend_from_slice(&self.file);
         b.extend_from_slice(&self.size.to_le_bytes());

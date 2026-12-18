@@ -806,7 +806,7 @@ pub(crate) enum Entry {
 }
 
 impl Entry {
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Entry::Obj(o) => &o.key,
             Entry::Prefix(p) => p,
@@ -815,7 +815,7 @@ impl Entry {
 }
 
 /// Parses a node's ListObjectsV2 answer, which the gateway asks for with `encoding-type=url`.
-fn parse_list(body: &[u8]) -> Result<NodeListing, S3Error> {
+pub(crate) fn parse_list(body: &[u8]) -> Result<NodeListing, S3Error> {
     let mut l = NodeListing::default();
     let mut cur = Obj::default();
     let decode = |t: &str| uri_decode(t).ok_or_else(s3::malformed);

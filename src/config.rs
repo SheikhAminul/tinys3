@@ -323,7 +323,7 @@ fn parse_gateway(raw: &RawConfig, size: &dyn Fn(&str, &str) -> Result<u64, Strin
 }
 
 /// `http://host:port` or `https://host:port`, with no path, user or query.
-fn parse_node_url(id: &str, url: &str) -> Result<NodeAddr, String> {
+pub(crate) fn parse_node_url(id: &str, url: &str) -> Result<NodeAddr, String> {
     let bad = || format!("config: node `{id}` url `{url}` must look like http://10.0.0.2:9000 or https://node1.example.com:9000");
     let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
