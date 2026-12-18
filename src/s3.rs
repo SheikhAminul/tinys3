@@ -1273,12 +1273,7 @@ pub(crate) fn walk_xml(body: &[u8], max_depth: usize, mut on_end: impl FnMut(&[&
                 path.push(e.local_name().as_ref().as_bytes().to_vec());
                 text.clear();
             }
-            Event::Text(t) => {
-                if text.len() > MAX_KEY_BYTES * 4 {
-                    return Err(malformed());
-                }
-                text.push_str(&t.xml10_content());
-            }
+            Event::Text(t) => text.push_str(&t.xml10_content()),
             Event::GeneralRef(g) => {
                 let name: &str = &g;
                 let ch = match g.resolve_char_ref().map_err(|_| malformed())? {
@@ -1305,6 +1300,10 @@ pub(crate) fn walk_xml(body: &[u8], max_depth: usize, mut on_end: impl FnMut(&[&
             Event::Eof if path.is_empty() => return Ok(()),
             Event::Eof => return Err(malformed()),
             _ => {}
+        }
+        // An element's text is a key, an ETag or a checksum; text, references and CDATA all count.
+        if text.len() > MAX_KEY_BYTES * 4 {
+            return Err(malformed());
         }
         buf.clear();
     }
@@ -1398,6 +1397,15 @@ mod tests {
         assert!(parse_delete(b"<Delete></Delete>").is_err());
         assert!(parse_delete(b"<Delete><Object><Key>a</Key>").is_err());
         assert!(parse_delete(b"not xml").is_err());
+        // Element text is capped however it arrives: one run of text, CDATA or references.
+        for body in [
+            format!("<Delete><Object><Key>{}</Key></Object></Delete>", "a".repeat(5000)),
+            format!("<Delete><Object><Key><![CDATA[{}]]></Key></Object></Delete>", "a".repeat(5000)),
+            format!("<Delete><Object><Key>{}</Key></Object></Delete>", "&lt;".repeat(5000)),
+        ] {
+            assert!(parse_delete(body.as_bytes()).is_err());
+        }
+        assert!(parse_delete(format!("<Delete><Object><Key>{}</Key></Object></Delete>", "a".repeat(1024)).as_bytes()).is_ok());
     }
 
     /// Paging by key and upload id marker reaches every upload, whatever order the uploads were started in.
