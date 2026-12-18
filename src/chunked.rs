@@ -31,6 +31,8 @@ pub struct ChunkDecoder {
     trailer_bytes: usize,
     pub trailers: Vec<(String, String)>,
     trailer_signature: Option<String>,
+    /// Line-end bytes seen after the end of the body.
+    after_end: usize,
     /// Decoded bytes so far, checked against `limit`.
     decoded: u64,
     limit: u64,
@@ -52,6 +54,7 @@ impl ChunkDecoder {
             trailer_bytes: 0,
             trailers: Vec::new(),
             trailer_signature: None,
+            after_end: 0,
             decoded: 0,
             limit,
         }
@@ -172,7 +175,8 @@ impl ChunkDecoder {
                 }
                 State::Done => {
                     // Some clients end with an extra CRLF; anything else after the end is an error.
-                    if input.iter().all(|&b| b == b'\r' || b == b'\n') && input.len() <= 4 {
+                    self.after_end += input.len();
+                    if input.iter().all(|&b| b == b'\r' || b == b'\n') && self.after_end <= 4 {
                         input.clear();
                     } else {
                         return Err(malformed());
@@ -200,5 +204,27 @@ impl ChunkDecoder {
             State::Done => Ok(self.decoded),
             _ => Err(S3Error::incomplete_body()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bytes after the final chunk (some clients add a CRLF) must stay bounded, or a client could keep an upload
+    /// open forever after its body ended.
+    #[test]
+    fn chunked_trailing_bytes_are_bounded() {
+        let mut d = ChunkDecoder::new(None, false, 10);
+        let mut out = Vec::new();
+        d.feed(Bytes::from_static(b"1\r\na\r\n0\r\n\r\n"), &mut out).unwrap();
+        let mut accepted = 0;
+        for _ in 0..100 {
+            if d.feed(Bytes::from_static(b"\r\n"), &mut out).is_err() {
+                break;
+            }
+            accepted += 1;
+        }
+        assert!(accepted <= 2, "accepted {accepted} extra line ends after the final chunk");
     }
 }
