@@ -325,6 +325,9 @@ def signed_chunked_put(key, data, chunk=8192, trailer=False, corrupt=None):
     req = AWSRequest(method="PUT", url=f"{EP}/{B}/{key}", headers=hd)
     SigV4Auth(Credentials(*RW), "s3", "us-east-1").add_auth(req)
     p = req.prepare()
+    # botocore sets X-Amz-Date itself at signing time, which can be a second later than ours.
+    amz_date = p.headers["X-Amz-Date"]
+    scope = f"{amz_date[:8]}/us-east-1/s3/aws4_request"
     prev = p.headers["Authorization"].rsplit("Signature=", 1)[1]
     k = ("AWS4" + RW[1]).encode()
     for part in (amz_date[:8], "us-east-1", "s3", "aws4_request"):

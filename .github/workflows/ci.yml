@@ -14,7 +14,7 @@ jobs:
       - run: cargo build --release && ls -l target/release/fillstore
       - name: Python and JavaScript clients
         run: |
-          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q boto3 awscrt
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q boto3 awscrt awscli
           mkdir -p /tmp/js && cd /tmp/js && npm init -y >/dev/null && npm install -q @aws-sdk/client-s3 @aws-sdk/lib-storage @aws-sdk/s3-request-presigner aws4fetch
       - name: Node tests
         run: |
