@@ -297,9 +297,11 @@ impl Store {
     pub async fn commit_part(self: &Arc<Self>, up: Upload, upload: [u8; 16], number: u16, checksum: Option<(Algorithm, Vec<u8>)>) -> Result<PartInfo, S3Error> {
         let part = PartInfo { file: up.id, size: up.written(), md5: up.md5(), mtime: now_ms(), checksum };
         let dest = self.shared.part_path(&part.file);
-        tokio::task::spawn_blocking(move || up.persist(&[], &dest)).await.map_err(|e| internal("commit task", e))??;
+        // The room stays held until the index counts the part.
+        let held = tokio::task::spawn_blocking(move || up.persist(&[], &dest)).await.map_err(|e| internal("commit task", e))??;
         let p = part.clone();
         let result = self.submit(|reply| crate::store::Op::Multipart(Op::Part { upload, number, part: p, reply })).await;
+        drop(held);
         if result.is_err() {
             let (shared, path) = (self.shared.clone(), self.shared.part_path(&part.file));
             let _ = tokio::task::spawn_blocking(move || shared.remove_file(&path)).await;

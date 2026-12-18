@@ -365,7 +365,7 @@ impl Store {
         let mut id = [0u8; 16];
         random(&mut id);
         let tmp = self.shared.root.join("tmp").join(hex(&id));
-        Ok(Upload { file: None, buf: Vec::new(), tmp: TempFile(Some(tmp)), id, written: 0, md5: Md5::new(), _reservation: guard })
+        Ok(Upload { file: None, buf: Vec::new(), tmp: TempFile(Some(tmp)), id, written: 0, md5: Md5::new(), reservation: guard })
     }
 
     /// Commits a finished upload: the old copy, if any, is replaced. With `if_none_match`, fails if the key exists.
@@ -393,10 +393,12 @@ impl Store {
         let shared = self.shared.clone();
         let dest = shared.object_path(&meta.id);
         // Everything up to the index commit happens in one trip to the blocking pool.
-        tokio::task::spawn_blocking(move || up.persist(&footer, &dest)).await.map_err(|e| internal("commit task", e))??;
+        // The room stays held until the index counts the object.
+        let held = tokio::task::spawn_blocking(move || up.persist(&footer, &dest)).await.map_err(|e| internal("commit task", e))??;
         let k = index_key(bucket, key);
         let m = meta.clone();
         let result = self.submit(|reply| Op::Put { key: k, meta: m, if_none_match, reply }).await;
+        drop(held);
         if result.is_err() {
             let path = self.shared.object_path(&meta.id);
             let shared = self.shared.clone();
@@ -874,7 +876,8 @@ pub(crate) fn disk_free(path: &Path) -> io::Result<u64> {
     Ok(s.f_bavail.saturating_mul(s.f_frsize))
 }
 
-struct Reservation {
+/// Room held for an upload against the node's capacity, given back when dropped.
+pub(crate) struct Reservation {
     store: Arc<Store>,
     size: u64,
 }
@@ -912,7 +915,7 @@ pub struct Upload {
     pub(crate) id: [u8; 16],
     written: u64,
     md5: Md5,
-    _reservation: Reservation,
+    reservation: Reservation,
 }
 
 impl Upload {
@@ -951,7 +954,8 @@ impl Upload {
     }
 
     /// Writes what's buffered and `footer`, syncs, and moves the file to `dest`. Runs on the blocking pool.
-    pub(crate) fn persist(mut self, footer: &[u8], dest: &Path) -> Result<(), S3Error> {
+    /// Returns the upload's room, which the caller holds until the index counts the file.
+    pub(crate) fn persist(mut self, footer: &[u8], dest: &Path) -> Result<Reservation, S3Error> {
         let tmp = self.tmp.0.clone().expect("an upload has its temp file");
         let mut file = match self.file.take() {
             Some(f) => f,
@@ -963,7 +967,7 @@ impl Upload {
         drop(file);
         move_into_place(&tmp, dest)?;
         self.tmp.0 = None;
-        Ok(())
+        Ok(self.reservation)
     }
 }
 /// Rebuilds the index from object files' footers, for recovery when the index is lost or damaged.
@@ -1161,6 +1165,50 @@ mod tests {
         drop(s);
         let s = Store::open(&dir, opts(1 << 20)).unwrap();
         assert_eq!(s.usage().used, 0);
+        s.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Room held for an upload stays held until its index entry counts it, so concurrent uploads can't fill a node
+    /// past its capacity in the moment between writing a file and committing it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn capacity_holds_under_concurrent_commits() {
+        let mut r = [0u8; 8];
+        random(&mut r);
+        let dir = std::env::temp_dir().join(format!("fillstore-cap-{}", hex(&r)));
+        let s = Store::open(&dir, opts(1 << 20)).unwrap();
+        for round in 0..20 {
+            let mut tasks = Vec::new();
+            for i in 0..48 {
+                let s = s.clone();
+                tasks.push(tokio::spawn(async move {
+                    let data = vec![i as u8; 64 << 10];
+                    match s.begin_upload(data.len() as u64).await {
+                        Ok(mut up) => {
+                            up.write(&data).await.unwrap();
+                            s.commit(
+                                up,
+                                "b",
+                                &format!("r{round}k{i}"),
+                                NewObject { content_type: String::new(), checksum_algorithm: None, headers: vec![] },
+                                None,
+                                false,
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        Err(e) => assert_eq!(e.code, "InsufficientStorage"),
+                    }
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+            assert!(s.usage().used <= 1 << 20, "round {round}: {} bytes used of {}", s.usage().used, 1 << 20);
+            let keys: Vec<String> = (0..48).map(|i| format!("r{round}k{i}")).collect();
+            s.delete("b", keys, None).await.unwrap();
+            assert_eq!(s.usage().used, 0);
+        }
         s.close();
         let _ = fs::remove_dir_all(&dir);
     }
