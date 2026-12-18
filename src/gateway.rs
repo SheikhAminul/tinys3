@@ -34,8 +34,8 @@ use std::time::Duration;
 
 /// The gateway's own requests to nodes (lookups, listings, deletes) must finish within this.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// A forwarded request without a body must get its response head within this.
-const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// A forwarded request must get its response head within this once its body (if any) has been sent.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 /// The most the gateway reads of a node's answer to its own requests; 1000 long keys take a few MB.
 const MAX_CALL_BODY: usize = 16 << 20;
 /// A node deletes a key carrying this header only if its copy has exactly this modification time.
@@ -411,15 +411,24 @@ impl Gateway {
         tokio::spawn(async move { gw.remove_copies(&path, &copies).await });
     }
 
-    /// Sends a client's request on to a node. Without a body, the response head must come in time.
+    /// Sends a client's request on to a node. The response head must come in time once the body has been sent,
+    /// however long the client takes to send it.
     async fn forward(&self, node: usize, req: Request<ReqBody>) -> Result<Response<NodeBody>, S3Error> {
         let n = &self.nodes[node];
-        let r = if req.body().is_end_stream() {
-            tokio::time::timeout(HEAD_TIMEOUT, n.send(req))
-                .await
-                .unwrap_or_else(|_| Err(SendError::Connect(io::Error::new(io::ErrorKind::TimedOut, "no response in time"))))
-        } else {
-            n.send(req).await
+        let late = || Err(SendError::Connect(io::Error::new(io::ErrorKind::TimedOut, "no response in time")));
+        let r = match req.body().sent() {
+            Some(sent) if !req.body().is_end_stream() => {
+                let send = n.send(req);
+                tokio::pin!(send);
+                tokio::select! {
+                    r = &mut send => r,
+                    _ = async {
+                        sent.notified().await;
+                        tokio::time::sleep(HEAD_TIMEOUT).await;
+                    } => late(),
+                }
+            }
+            _ => tokio::time::timeout(HEAD_TIMEOUT, n.send(req)).await.unwrap_or_else(|_| late()),
         };
         r.map_err(|e| {
             if e.client_body() {
@@ -489,7 +498,7 @@ impl Gateway {
         let Some((target, reservation)) = self.place(&loc, size, holder.map(|h| h.0)) else {
             return Err(if loc.failed() { slow_down() } else { no_room() });
         };
-        let resp = self.forward(target, Outgoing::new(parts).into_request(ReqBody::Stream(body))).await?;
+        let resp = self.forward(target, Outgoing::new(parts).into_request(ReqBody::stream(body))).await?;
         drop(reservation);
         // Room ran out between the lookup and the write; a retry looks again and may pick another node.
         if resp.status() == StatusCode::INSUFFICIENT_STORAGE {
@@ -579,7 +588,7 @@ impl Gateway {
             .find(|&i| room(i).is_some_and(|r| r >= self.headroom))
             .or_else(|| (0..n).rev().filter_map(|i| Some((i, room(i)?))).max_by_key(|&(_, r)| r).map(|(i, _)| i))
             .ok_or_else(slow_down)?;
-        Ok(relay(self.forward(target, Outgoing::new(parts).into_request(ReqBody::Stream(body))).await?))
+        Ok(relay(self.forward(target, Outgoing::new(parts).into_request(ReqBody::stream(body))).await?))
     }
 
     async fn to_upload(&self, req: Request<Incoming>, a: &Admitted) -> Result<GResp, S3Error> {
@@ -590,7 +599,7 @@ impl Gateway {
         }
         let node = self.upload_node(&a.query)?;
         let (parts, body) = req.into_parts();
-        Ok(relay(self.forward(node, Outgoing::new(parts).into_request(ReqBody::Stream(body))).await?))
+        Ok(relay(self.forward(node, Outgoing::new(parts).into_request(ReqBody::stream(body))).await?))
     }
 
     async fn complete(&self, req: Request<Incoming>, a: &Admitted) -> Result<GResp, S3Error> {
@@ -599,7 +608,7 @@ impl Gateway {
         let path = parts.uri.path().to_string();
         // Copies of the key on other nodes become stale once the upload completes.
         let loc = self.locate(&path).await;
-        let resp = self.forward(node, Outgoing::new(parts).into_request(ReqBody::Stream(body))).await?;
+        let resp = self.forward(node, Outgoing::new(parts).into_request(ReqBody::stream(body))).await?;
         if resp.status().is_success() {
             let old: Vec<_> = loc.copies().filter(|c| c.0 != node).collect();
             self.remove_copies(&path, &old).await;
@@ -1160,5 +1169,72 @@ mod tests {
         assert!(!signs_header(&h, "", "range"));
         assert!(signs_header(&HeaderMap::new(), "X-Amz-SignedHeaders=expect%3Bhost&X-Amz-Signature=0", "expect"));
         assert!(!signs_header(&HeaderMap::new(), "X-Amz-SignedHeaders=host", "expect"));
+    }
+
+    /// A node that takes a forwarded body and then never answers must not hang the client's request: once the
+    /// body is through, the response head has HEAD_TIMEOUT to come, as for requests without a body.
+    #[tokio::test]
+    async fn streamed_upload_to_a_silent_node_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let node = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_port = node.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = node.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            match c.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                        buf.drain(..end + 4);
+                        if head.starts_with("head ") {
+                            let answer = "HTTP/1.1 404 Not Found\r\nx-fillstore-node: node1\r\nx-fillstore-available: 1000000\r\ncontent-length: 0\r\n\r\n";
+                            c.write_all(answer.as_bytes()).await.unwrap();
+                        } else {
+                            // Read the body, then hold the connection without answering.
+                            let mut rest = [0u8; 64];
+                            while c.read(&mut rest).await.is_ok_and(|n| n > 0) {}
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let config = format!(
+            "listen = \"127.0.0.1:1\"\nbuckets = [\"tare\"]\n[gateway_key]\naccess_key = \"GATEWAYKEY0000001\"\nsecret_key = \"gatewaysecret-0123456789abcdefghijk\"\n\
+             [[nodes]]\nid = \"node1\"\nurl = \"http://127.0.0.1:{node_port}\"\n\
+             [[keys]]\naccess_key = \"TESTACCESSKEY0001\"\nsecret_key = \"testsecretkey-0123456789abcdefghijklmn\"\nread_write = [\"tare\"]\n"
+        );
+        let gw = Arc::new(Gateway::new(Config::parse_as(&config, crate::config::Role::Gateway).unwrap()).unwrap());
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_port = front.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (c, _) = front.accept().await.unwrap();
+            let svc = hyper::service::service_fn(move |req| {
+                let gw = gw.clone();
+                async move { Ok::<_, std::convert::Infallible>(handle(gw, req).await) }
+            });
+            let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(c), svc).await;
+        });
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_str(&format!("127.0.0.1:{front_port}")).unwrap());
+        crate::auth::sign("TESTACCESSKEY0001", "testsecretkey-0123456789abcdefghijklmn", "PUT", "/tare/k", "", &mut h, "UNSIGNED-PAYLOAD", now_ms());
+        let mut req = String::from("PUT /tare/k HTTP/1.1\r\ncontent-length: 5\r\n");
+        for (k, v) in &h {
+            req += &format!("{k}: {}\r\n", v.to_str().unwrap());
+        }
+        req += "\r\nhello";
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", front_port)).await.unwrap();
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut answer = [0u8; 64];
+        let n = tokio::time::timeout(HEAD_TIMEOUT * 3, c.read(&mut answer)).await.expect("the gateway answers in time").unwrap();
+        assert!(answer[..n].starts_with(b"HTTP/1.1 503"), "{}", String::from_utf8_lossy(&answer[..n]));
     }
 }

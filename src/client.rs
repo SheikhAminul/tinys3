@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio::time::Sleep;
 use tokio_rustls::TlsConnector;
 
@@ -34,7 +35,8 @@ const MAX_BUF: usize = 64 * 1024;
 pub enum ReqBody {
     Empty,
     Full(Option<Bytes>),
-    Stream(Incoming),
+    /// A client's body passed through, and a signal raised once it has all been read.
+    Stream(Incoming, Arc<Notify>),
 }
 
 impl ReqBody {
@@ -42,12 +44,24 @@ impl ReqBody {
         if b.is_empty() { ReqBody::Empty } else { ReqBody::Full(Some(b)) }
     }
 
+    pub fn stream(b: Incoming) -> ReqBody {
+        ReqBody::Stream(b, Arc::new(Notify::new()))
+    }
+
+    /// For a streamed body, what's notified once all of it has been sent on.
+    pub fn sent(&self) -> Option<Arc<Notify>> {
+        match self {
+            ReqBody::Stream(_, done) => Some(done.clone()),
+            _ => None,
+        }
+    }
+
     /// A copy, if this body can be sent again.
     fn replay(&self) -> Option<ReqBody> {
         match self {
             ReqBody::Empty => Some(ReqBody::Empty),
             ReqBody::Full(b) => Some(ReqBody::Full(b.clone())),
-            ReqBody::Stream(_) => None,
+            ReqBody::Stream(..) => None,
         }
     }
 }
@@ -60,7 +74,14 @@ impl HttpBody for ReqBody {
         match self.get_mut() {
             ReqBody::Empty => Poll::Ready(None),
             ReqBody::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
-            ReqBody::Stream(s) => Pin::new(s).poll_frame(cx),
+            ReqBody::Stream(s, done) => {
+                let r = Pin::new(&mut *s).poll_frame(cx);
+                // The sender may stop polling as soon as the body reports its end, so check that too.
+                if matches!(r, Poll::Ready(None)) || (r.is_ready() && s.is_end_stream()) {
+                    done.notify_one();
+                }
+                r
+            }
         }
     }
 
@@ -68,7 +89,7 @@ impl HttpBody for ReqBody {
         match self {
             ReqBody::Empty => true,
             ReqBody::Full(b) => b.is_none(),
-            ReqBody::Stream(s) => s.is_end_stream(),
+            ReqBody::Stream(s, _) => s.is_end_stream(),
         }
     }
 
@@ -76,7 +97,7 @@ impl HttpBody for ReqBody {
         match self {
             ReqBody::Empty => SizeHint::with_exact(0),
             ReqBody::Full(b) => SizeHint::with_exact(b.as_ref().map_or(0, |b| b.len() as u64)),
-            ReqBody::Stream(s) => s.size_hint(),
+            ReqBody::Stream(s, _) => s.size_hint(),
         }
     }
 }
