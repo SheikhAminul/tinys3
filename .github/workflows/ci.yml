@@ -25,3 +25,8 @@ jobs:
       - run: tests/recovery.sh target/release/fillstore /tmp/venv/bin/python3
       - run: tests/tls.sh target/release/fillstore /tmp/venv/bin/python3
       - run: JSTEST=/tmp/js tests/gateway.sh target/release/fillstore /tmp/venv/bin/python3
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t fillstore . && docker run --rm fillstore --version

@@ -1,0 +1,59 @@
+# fillstore gateway in front of storage nodes.
+# Install:
+#   sudo useradd --system --home-dir /var/lib/fillstore --shell /usr/sbin/nologin fillstore
+#   sudo install -m 0755 fillstore /usr/local/bin/fillstore
+#   sudo install -d -m 0750 -o root -g fillstore /etc/fillstore
+#   sudo install -m 0600 -o fillstore -g fillstore gateway.toml /etc/fillstore/gateway.toml
+#   sudo cp fillstore-gateway.service /etc/systemd/system/ && sudo systemctl enable --now fillstore-gateway
+# The config, and a TLS key file if you use one, must be readable only by the service user (mode 0600),
+# or fillstore refuses to start. Load a renewed certificate with: sudo systemctl reload fillstore-gateway
+
+[Unit]
+Description=fillstore S3-compatible gateway
+Documentation=https://github.com/SheikhAminul/fillstore
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fillstore
+Group=fillstore
+ExecStart=/usr/local/bin/fillstore gateway --config /etc/fillstore/gateway.toml
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+
+# The gateway stores nothing.
+UMask=0077
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

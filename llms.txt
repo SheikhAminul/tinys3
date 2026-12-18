@@ -1,0 +1,39 @@
+# fillstore
+
+> fillstore is a lightweight, self-hosted, S3-compatible object storage server written in Rust: one 4.3 MB
+> binary that runs as a storage node or as a gateway. Each node stores objects on its own disk up to a fixed
+> capacity; the gateway serves several nodes as one S3 endpoint and fills them in order, using freed space on
+> earlier nodes again at once. Licence: MIT OR Apache-2.0. Status: feature-complete and tested, not yet proven
+> in production.
+
+Key facts:
+
+- S3 operations: PutObject, GetObject (ranges, conditional), HeadObject, DeleteObject, DeleteObjects,
+  ListObjectsV2, ListObjects, ListBuckets, HeadBucket, GetBucketLocation, presigned GET/HEAD/PUT, multipart
+  uploads, aws-chunked uploads with CRC32, CRC32C, CRC64NVME, SHA-1 and SHA-256 checksums.
+- Not supported (501 or absent): CopyObject, versioning, ACLs, bucket policies, IAM, tagging, lifecycle,
+  replication, erasure coding, web console, SigV2, virtual-hosted bucket URLs. Buckets are fixed in the config.
+- Authentication: AWS Signature V4 only. TLS 1.2 and 1.3 via rustls, reloaded on SIGHUP.
+- Measured (4-vCPU VM, December 2026): 6.6 MB idle memory, 27 MB peak; GET 4 KB 26,400 requests/s; PUT 4 KB
+  5,100 requests/s at 16 connections; GET 10 MB 3.4 GiB/s.
+- One copy per object; protect disks with RAID or backups. `fillstore rebuild-index` rebuilds the index from
+  the object files.
+- Install: `cargo install --locked --git https://github.com/SheikhAminul/fillstore`, then
+  `fillstore serve --config fillstore.toml` or `fillstore gateway --config gateway.toml`.
+- Clients: any S3 client using SigV4 and path-style URLs; tested with the AWS CLI, boto3, the AWS SDK for
+  JavaScript v3 and aws4fetch.
+
+## Docs
+
+- [README](https://github.com/SheikhAminul/fillstore/blob/main/README.md): overview, quick start, S3 support table, gateway behaviour, security, measurements, FAQ
+- [Node config example](https://github.com/SheikhAminul/fillstore/blob/main/fillstore.example.toml): every node setting, commented
+- [Gateway config example](https://github.com/SheikhAminul/fillstore/blob/main/gateway.example.toml): every gateway setting, commented
+- [systemd units](https://github.com/SheikhAminul/fillstore/tree/main/contrib/systemd): hardened services for a node and a gateway
+- [Dockerfile](https://github.com/SheikhAminul/fillstore/blob/main/Dockerfile): distroless container image
+
+## Development
+
+- [AGENTS.md](https://github.com/SheikhAminul/fillstore/blob/main/AGENTS.md): code layout, build and test commands, invariants
+- [CONTRIBUTING.md](https://github.com/SheikhAminul/fillstore/blob/main/CONTRIBUTING.md): how to contribute
+- [SECURITY.md](https://github.com/SheikhAminul/fillstore/blob/main/SECURITY.md): reporting vulnerabilities
+- [CHANGELOG.md](https://github.com/SheikhAminul/fillstore/blob/main/CHANGELOG.md): changes by version

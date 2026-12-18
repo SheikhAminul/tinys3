@@ -36,7 +36,7 @@ capacity = "50GB"
 # upload_expiry_days = 7
 
 # Buckets are fixed here; clients can't create or delete them.
-buckets = ["tare"]
+buckets = ["my-bucket"]
 
 # HTTPS. Tables like [tls] go after the plain settings above. PEM files: the certificate chain
 # (leaf first) and its private key, which must be `chmod 600`.
@@ -51,7 +51,7 @@ buckets = ["tare"]
 [[keys]]
 access_key = "REPLACEWITHYOURKEY01"
 secret_key = "replace-with-a-long-random-secret-from-the-command-above"
-read_write = ["tare"]
+read_write = ["my-bucket"]
 
 # A read-only key; "*" means every bucket.
 # [[keys]]

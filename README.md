@@ -1,12 +1,20 @@
 # fillstore
 
-A small, S3-compatible object store written in Rust. Each node has a fixed capacity (for example 50 GB).
-A gateway fills one node before using the next, and sends new writes back to a node as soon as deletes or
-expiry free space on it.
+**Lightweight, self-hosted S3-compatible object storage in one 4.3 MB Rust binary.** Run it on each storage
+server to get an S3 API on that server's disk with a fixed capacity, and put the fillstore gateway in front to
+use several servers as one endpoint that fills them in order: the first until its cap, then the next. Deleted
+space on an earlier server is used again straight away.
+
+[![CI](https://github.com/SheikhAminul/fillstore/actions/workflows/ci.yml/badge.svg)](https://github.com/SheikhAminul/fillstore/actions/workflows/ci.yml)
+![Licence: MIT or Apache-2.0](https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue)
+![Rust 1.90+](https://img.shields.io/badge/rust-1.90%2B-orange)
 
 > **Status: feature-complete and tested; not yet proven in production.** The node, gateway, multipart uploads
 > and TLS pass the test suites, randomized tests and 12-minute soak tests with crashes. Try it on your own
 > servers before relying on it. See [Status](#status).
+
+Works with any S3 client that uses SigV4 and path-style URLs; tested with the AWS CLI, boto3, the AWS SDK for
+JavaScript v3 and aws4fetch.
 
 ## Why
 
@@ -15,8 +23,29 @@ RAM, or carry licences and security records that don't fit. fillstore aims to be
 
 1. **Secure:** SigV4 only, every byte checked, no `unsafe` code, strict input limits.
 2. **Fast:** async I/O, one copy per byte on reads, small objects read and written in one disk trip.
-3. **Light on CPU and RAM:** about 7 MB of memory when idle.
+3. **Light on CPU and RAM:** about 7 MB of memory when idle, 27 MB at peak in the tests below.
 4. **Small:** one 4.3 MB binary (node and gateway), no runtime dependencies beyond the C library.
+
+Use fillstore when you want plain object storage for an application on one or a few servers, with each
+server's share capped. Use something else when you need replication or erasure coding across servers,
+versioning, object lock, IAM policies or a web console.
+
+## Compared with other self-hosted S3 servers
+
+fillstore keeps a narrow feature set so it can stay small. Other servers do much more; this table is about
+footprint and placement only.
+
+| Server | Language | Licence | Idle memory | How data is placed across servers |
+| --- | --- | --- | --- | --- |
+| fillstore | Rust | MIT or Apache-2.0 | 6.6 MB per node, 5.3 MB gateway | Fills servers in order, each up to its cap |
+| [Garage](https://garagehq.deuxfleurs.fr/) | Rust | AGPL-3.0 | about 53 MB | Spreads by capacity weight; one copy per object is documented as for testing only |
+| [RustFS](https://github.com/rustfs/rustfs) | Rust | Apache-2.0 | about 345 MB | Distributed pools |
+| MinIO | Go | AGPL-3.0 | about 424 MB | Server pools; community repository archived in April 2026 |
+| [SeaweedFS](https://github.com/seaweedfs/seaweedfs) | Go | Apache-2.0 | about 804 MB (three processes) | Volume servers |
+
+fillstore's figures are from [Measured performance](#measured-performance). The others are from one
+[independent benchmark](https://gist.github.com/komsit37/7029089c05b741931dd21ac49687dd4b) (March 2026), on
+a different machine, so compare them only roughly.
 
 ## Quick start
 
@@ -43,7 +72,7 @@ fillstore gateway --config gateway.toml
 Any S3 client works with path-style addressing:
 
 ```sh
-aws --endpoint-url http://127.0.0.1:9000 s3 cp photo.jpg s3://tare/photos/photo.jpg
+aws --endpoint-url http://127.0.0.1:9000 s3 cp photo.jpg s3://my-bucket/photos/photo.jpg
 ```
 
 ```js
@@ -125,6 +154,43 @@ lookup on every write:
 - A node that goes down in the instant between the delete's check and the delete itself can still keep an
   old copy.
 
+
+## Configuration
+
+Each process reads one TOML file, which must be mode 0600 because it holds secret keys. The commented
+examples list every setting: [fillstore.example.toml](fillstore.example.toml) for a node and
+[gateway.example.toml](gateway.example.toml) for a gateway. The main node settings:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `listen` | required | Address and port, for example `0.0.0.0:9000` |
+| `data_dir` | required | Folder for objects and the index, created with mode 0700 |
+| `capacity` | required | Most object bytes this node holds, for example `50GB`; then 507 InsufficientStorage |
+| `min_free` | `1GB` | Refuse writes when the disk's real free space would drop below this |
+| `max_object_size` | `5GiB` | Largest object, for a single PUT or a completed multipart upload |
+| `max_connections` | `256` | Open connections at once |
+| `buckets` | required | Fixed list of bucket names; there is no API to create buckets |
+| `node_id` | none | This node's name in a gateway's node list |
+| `[tls]` | off | `cert` and `key` PEM files for HTTPS; SIGHUP reloads them |
+| `[[keys]]` | required | Access key, secret, and `read` or `read_write` bucket lists (`"*"` for all) |
+
+## Running in production
+
+- **systemd:** hardened units for a node and a gateway are in [contrib/systemd](contrib/systemd), with
+  install steps at the top of each file. They run as a dedicated user that can write only the data folder.
+- **Docker:** the [Dockerfile](Dockerfile) builds a 49 MB image on distroless, running as uid 65532:
+
+  ```sh
+  docker build -t fillstore .
+  sudo chown 65532:65532 fillstore.toml data && chmod 600 fillstore.toml   # data_dir = "/data" in the config
+  docker run -d -p 9000:9000 -v "$PWD/fillstore.toml:/etc/fillstore/fillstore.toml:ro" -v "$PWD/data:/data" fillstore
+  ```
+
+- **One copy per object:** fillstore doesn't replicate. Protect each node's disk with RAID or back up its data
+  folder; `fillstore rebuild-index` recreates the index from the object files alone.
+- **Clocks:** keep server clocks in sync (NTP). Requests more than 15 minutes off are refused, and the gateway
+  uses modification times to pick the newest copy.
+- **Network:** serve HTTPS with `[tls]` or a proxy, and keep nodes reachable only by the gateway.
 
 ## Security
 
@@ -229,6 +295,33 @@ odd keys; ranges and conditional requests; pagination; DeleteObjects limits and 
 full-node refusal and space reuse; 64 parallel uploads; racing writers on one key (readers always see a
 whole object); `kill -9` during an upload; and rebuilding a lost index.
 
+## FAQ
+
+**Is fillstore a MinIO alternative?** For applications that store, read, list and delete objects through the
+operations in [S3 support](#s3-support), yes, with a much smaller footprint. It has no versioning,
+replication, IAM policies, lifecycle rules or web console.
+
+**Does it keep more than one copy of my data?** No. Each object lives on one node. Use RAID or backups.
+
+**Can I add a server later?** Yes. Add a node to the end of the gateway's `[[nodes]]` list and restart the
+gateway. Existing objects stay where they are, and new objects go to the first node with room. There is no
+automatic rebalancing or draining of a node.
+
+**What happens when every node is full?** Uploads get 507 InsufficientStorage. Deleting objects frees space at
+once.
+
+**How large can an object be?** Up to `max_object_size` (5 GiB by default), sent as one PUT or as a multipart
+upload of up to 10,000 parts. Raise the setting for larger objects.
+
+**Can objects expire automatically?** Not yet; lifecycle rules return 501. Delete them from your application
+or a scheduled job.
+
+**Which platforms does it run on?** It is built and tested on Linux. It uses Unix file APIs, so Windows isn't
+supported.
+
+**Does it support virtual-hosted bucket URLs or SigV2?** No. Use path-style addressing (`forcePathStyle`) and
+SigV4, which current AWS SDKs use by default.
+
 ## Status
 
 Done:
@@ -247,6 +340,12 @@ Next:
 - [ ] A trial on real servers and disks
 - [ ] CopyObject
 - [ ] Release binaries and packaging
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) (also read by coding agents such as Claude
+Code). Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). Changes are listed in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Licence
 

@@ -20,7 +20,7 @@ listen = "0.0.0.0:9000"
 # ca_file = "/etc/fillstore/nodes-ca.pem"
 
 # Must list the same buckets as every node.
-buckets = ["tare"]
+buckets = ["my-bucket"]
 
 # The key the gateway signs its own requests to nodes with (lookups, listings, removing stale copies).
 # Add it to every node's [[keys]] with read_write to the same buckets, and never give it to a client:
@@ -44,4 +44,4 @@ url = "http://10.0.0.12:9000"
 [[keys]]
 access_key = "REPLACEWITHYOURKEY01"
 secret_key = "replace-with-a-long-random-secret-from-the-command-above"
-read_write = ["tare"]
+read_write = ["my-bucket"]
