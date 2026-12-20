@@ -1,6 +1,6 @@
 """Placement, merging and failure checks for a gateway in front of two nodes, run by tests/gateway.sh.
 
-Usage: python3 tests/gateway_checks.py <gateway url> <node1 url> <node2 url> <dir with node2.pid> <fillstore binary>
+Usage: python3 tests/gateway_checks.py <gateway url> <node1 url> <node2 url> <dir with node2.pid> <tinys3 binary>
 The nodes are fresh, hold 20 MB each, and the gateway's multipart_headroom is 10 MB.
 """
 import base64
@@ -75,7 +75,7 @@ def eventually(fn, seconds=3.0):
 
 
 def avail(c):
-    return int(c.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-available"])
+    return int(c.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-tinys3-available"])
 
 
 def body(key):
@@ -122,8 +122,8 @@ check("refused upload stored nowhere", where("big") == [])
 gw.put_object(Bucket=B, Key="big", Body=b"\0" * max(a1, a2))
 check("exact fill lands where it fits", where("big") == [1 if a1 >= a2 else 2] and avail(nodes[1 if a1 >= a2 else 2]) == 0)
 h = gw.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]
-check("gateway sums usage", int(h["x-fillstore-capacity"]) == 40 * MB and int(h["x-fillstore-available"]) == avail(n1) + avail(n2), h)
-check("node headers stay internal", not any(k.startswith("x-fillstore") for k in gw.head_object(Bucket=B, Key="big")["ResponseMetadata"]["HTTPHeaders"]))
+check("gateway sums usage", int(h["x-tinys3-capacity"]) == 40 * MB and int(h["x-tinys3-available"]) == avail(n1) + avail(n2), h)
+check("node headers stay internal", not any(k.startswith("x-tinys3") for k in gw.head_object(Bucket=B, Key="big")["ResponseMetadata"]["HTTPHeaders"]))
 # DeleteObjects reaches every node.
 r = gw.delete_objects(Bucket=B, Delete={"Objects": [{"Key": f"fill/{i}"} for i in range(7)] + [{"Key": "big"}]})
 check("delete objects across nodes", len(r["Deleted"]) == 8 and all(where(f"fill/{i}") == [] for i in range(7)) and where("big") == [])
@@ -270,20 +270,20 @@ check("node listings empty too", not n1.list_multipart_uploads(Bucket=B).get("Up
 gk = client(N1, GK)
 check("gateway key: lookup of a missing key", code(lambda: gk.head_object(Bucket=B, Key="nope")) == ("404", 404))
 h = gk.head_object(Bucket=B, Key="filler")["ResponseMetadata"]["HTTPHeaders"]
-check("gateway key: lookup reports mtime and room", {"x-fillstore-mtime", "x-fillstore-available", "x-fillstore-node"} <= set(h), h)
+check("gateway key: lookup reports mtime and room", {"x-tinys3-mtime", "x-tinys3-available", "x-tinys3-node"} <= set(h), h)
 check("gateway key: bucket", gk.head_bucket(Bucket="other")["ResponseMetadata"]["HTTPStatusCode"] == 200)
 check("gateway key: listing", gk.list_objects_v2(Bucket="other")["KeyCount"] == 0)
 check("gateway key: upload listing", "Uploads" not in gk.list_multipart_uploads(Bucket=B))
 
 
 def cond_delete(ep, key, mtime):
-    req = AWSRequest(method="DELETE", url=f"{ep}/{B}/{key}", headers={"x-fillstore-if-mtime": str(mtime), "X-Amz-Content-SHA256": hashlib.sha256(b"").hexdigest()})
+    req = AWSRequest(method="DELETE", url=f"{ep}/{B}/{key}", headers={"x-tinys3-if-mtime": str(mtime), "X-Amz-Content-SHA256": hashlib.sha256(b"").hexdigest()})
     SigV4Auth(Credentials(*GK), "s3", "us-east-1").add_auth(req)
     p = req.prepare()
     return http.request("DELETE", p.url, headers=dict(p.headers), retries=False).status
 
 
-m = int(h["x-fillstore-mtime"])
+m = int(h["x-tinys3-mtime"])
 check("conditional delete keeps a newer copy", cond_delete(N1, "filler", m - 1) == 204 and where("filler") == [1])
 check("conditional delete removes the seen copy", cond_delete(N1, "filler", m) == 204 and where("filler") == [])
 check("gateway key isn't a client key", code(lambda: client(GW, GK).list_buckets()) == ("InvalidAccessKeyId", 403))

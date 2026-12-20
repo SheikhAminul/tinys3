@@ -1,24 +1,24 @@
-# fillstore storage node.
+# tinys3 storage node.
 # Install:
-#   sudo useradd --system --home-dir /var/lib/fillstore --shell /usr/sbin/nologin fillstore
-#   sudo install -m 0755 fillstore /usr/local/bin/fillstore
-#   sudo install -d -m 0750 -o root -g fillstore /etc/fillstore
-#   sudo install -m 0600 -o fillstore -g fillstore fillstore.toml /etc/fillstore/fillstore.toml
-#   sudo cp fillstore.service /etc/systemd/system/ && sudo systemctl enable --now fillstore
+#   sudo useradd --system --home-dir /var/lib/tinys3 --shell /usr/sbin/nologin tinys3
+#   sudo install -m 0755 tinys3 /usr/local/bin/tinys3
+#   sudo install -d -m 0750 -o root -g tinys3 /etc/tinys3
+#   sudo install -m 0600 -o tinys3 -g tinys3 tinys3.toml /etc/tinys3/tinys3.toml
+#   sudo cp tinys3.service /etc/systemd/system/ && sudo systemctl enable --now tinys3
 # The config, and a TLS key file if you use one, must be readable only by the service user (mode 0600),
-# or fillstore refuses to start. Load a renewed certificate with: sudo systemctl reload fillstore
+# or tinys3 refuses to start. Load a renewed certificate with: sudo systemctl reload tinys3
 
 [Unit]
-Description=fillstore S3-compatible storage node
-Documentation=https://github.com/SheikhAminul/fillstore
+Description=tinys3 S3-compatible storage node
+Documentation=https://github.com/SheikhAminul/tinys3
 After=network-online.target local-fs.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=fillstore
-Group=fillstore
-ExecStart=/usr/local/bin/fillstore serve --config /etc/fillstore/fillstore.toml
+User=tinys3
+Group=tinys3
+ExecStart=/usr/local/bin/tinys3 serve --config /etc/tinys3/tinys3.toml
 ExecReload=/bin/kill -HUP $MAINPID
 # SIGTERM lets queued index commits finish and records a clean stop.
 KillSignal=SIGTERM
@@ -28,9 +28,9 @@ RestartSec=2
 LimitNOFILE=65536
 
 # The node writes only its data folder. Match data_dir in the config.
-StateDirectory=fillstore
+StateDirectory=tinys3
 StateDirectoryMode=0700
-ReadWritePaths=/var/lib/fillstore
+ReadWritePaths=/var/lib/tinys3
 UMask=0077
 
 # Hardening

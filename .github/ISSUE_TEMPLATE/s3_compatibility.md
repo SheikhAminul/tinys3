@@ -1,6 +1,6 @@
 ---
 name: S3 compatibility
-about: An S3 client or operation that fails against fillstore
+about: An S3 client or operation that fails against tinys3
 labels: compatibility
 ---
 

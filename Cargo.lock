@@ -209,34 +209,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fillstore"
-version = "0.1.0"
-dependencies = [
- "base64",
- "bytes",
- "crc32c",
- "crc32fast",
- "crc64fast-nvme",
- "getrandom 0.4.4",
- "hmac",
- "hyper",
- "hyper-util",
- "md-5",
- "quick-xml",
- "redb",
- "rustix",
- "rustls",
- "rustls-native-certs",
- "serde",
- "sha1",
- "sha2",
- "subtle",
- "tokio",
- "tokio-rustls",
- "toml",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -718,6 +690,34 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tinys3"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "crc32c",
+ "crc32fast",
+ "crc64fast-nvme",
+ "getrandom 0.4.4",
+ "hmac",
+ "hyper",
+ "hyper-util",
+ "md-5",
+ "quick-xml",
+ "redb",
+ "rustix",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "sha1",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "toml",
 ]
 
 [[package]]

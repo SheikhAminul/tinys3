@@ -13,7 +13,7 @@ The client and version (for example AWS CLI 2.x, boto3, rclone), the request or 
 with secrets removed.
 
 **Version**
-Output of `fillstore --version`, and node or gateway.
+Output of `tinys3 --version`, and node or gateway.
 
 **Logs**
 Relevant stderr lines, with any keys or presigned URLs removed.

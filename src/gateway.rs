@@ -39,7 +39,7 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30
 /// The most the gateway reads of a node's answer to its own requests; 1000 long keys take a few MB.
 const MAX_CALL_BODY: usize = 16 << 20;
 /// A node deletes a key carrying this header only if its copy has exactly this modification time.
-const IF_MTIME: &str = "x-fillstore-if-mtime";
+const IF_MTIME: &str = "x-tinys3-if-mtime";
 
 pub struct Gateway {
     pub config: Config,
@@ -218,7 +218,7 @@ fn signs_header(h: &HeaderMap, raw_query: &str, name: &str) -> bool {
 }
 
 /// A node's response as it goes back to the client: without hop-by-hop headers or the node's own
-/// `x-fillstore-*` headers, which describe one node, not the store.
+/// `x-tinys3-*` headers, which describe one node, not the store.
 fn relay(resp: Response<NodeBody>) -> GResp {
     let (mut parts, body) = resp.into_parts();
     strip_response_headers(&mut parts.headers);
@@ -230,7 +230,7 @@ fn strip_response_headers(h: &mut HeaderMap) {
         .keys()
         .filter(|n| {
             let n = n.as_str();
-            matches!(n, "connection" | "keep-alive" | "transfer-encoding" | "trailer" | "upgrade") || n.starts_with("proxy-") || n.starts_with("x-fillstore-")
+            matches!(n, "connection" | "keep-alive" | "transfer-encoding" | "trailer" | "upgrade") || n.starts_with("proxy-") || n.starts_with("x-tinys3-")
         })
         .cloned()
         .collect();
@@ -315,11 +315,11 @@ impl Gateway {
                     eprintln!("warning: node {} answered {} to the gateway's key; give it the gateway key with read_write on every bucket", n.addr.id, a.status)
                 }
                 Ok(a) => {
-                    if header_str(&a.headers, "x-fillstore-node") != Some(n.addr.id.as_str()) {
+                    if header_str(&a.headers, "x-tinys3-node") != Some(n.addr.id.as_str()) {
                         eprintln!(
                             "warning: node {} reports node_id {:?}; set node_id = \"{}\" on it",
                             n.addr.id,
-                            header_str(&a.headers, "x-fillstore-node").unwrap_or(""),
+                            header_str(&a.headers, "x-tinys3-node").unwrap_or(""),
                             n.addr.id
                         );
                     }
@@ -330,10 +330,10 @@ impl Gateway {
 
     /// The node must call itself what the gateway calls it: upload ids are routed by that name.
     fn identity(&self, node: &Node, h: &HeaderMap) -> Result<(), ()> {
-        if header_str(h, "x-fillstore-node") == Some(node.addr.id.as_str()) {
+        if header_str(h, "x-tinys3-node") == Some(node.addr.id.as_str()) {
             Ok(())
         } else {
-            node.warn(&format!("reports node_id {:?}, not {:?}; check its node_id", header_str(h, "x-fillstore-node").unwrap_or(""), node.addr.id));
+            node.warn(&format!("reports node_id {:?}, not {:?}; check its node_id", header_str(h, "x-tinys3-node").unwrap_or(""), node.addr.id));
             Err(())
         }
     }
@@ -369,7 +369,7 @@ impl Gateway {
             }
         };
         let mtime = match a.status {
-            StatusCode::OK => Some(header_num(&a.headers, "x-fillstore-mtime")?),
+            StatusCode::OK => Some(header_num(&a.headers, "x-tinys3-mtime")?),
             StatusCode::NOT_FOUND => None,
             s => {
                 node.warn(&format!("answered {s} to a lookup"));
@@ -377,7 +377,7 @@ impl Gateway {
             }
         };
         // A 404 without usage headers means the node doesn't know the bucket, or didn't take the key as a writer.
-        let Some(available) = header_num(&a.headers, "x-fillstore-available") else {
+        let Some(available) = header_num(&a.headers, "x-tinys3-available") else {
             node.warn("answered a lookup without its fill level; check its buckets and the gateway key");
             return None;
         };
@@ -647,9 +647,9 @@ impl Gateway {
             let usage = (a.status == StatusCode::OK)
                 .then(|| {
                     Some((
-                        header_num::<u64>(&a.headers, "x-fillstore-used")?,
-                        header_num::<u64>(&a.headers, "x-fillstore-capacity")?,
-                        header_num::<u64>(&a.headers, "x-fillstore-available")?,
+                        header_num::<u64>(&a.headers, "x-tinys3-used")?,
+                        header_num::<u64>(&a.headers, "x-tinys3-capacity")?,
+                        header_num::<u64>(&a.headers, "x-tinys3-available")?,
                     ))
                 })
                 .flatten();
@@ -666,9 +666,9 @@ impl Gateway {
         let h = r.headers_mut();
         h.insert("x-amz-bucket-region", HeaderValue::from_static("us-east-1"));
         if access == Access::ReadWrite {
-            h.insert("x-fillstore-used", HeaderValue::from(used));
-            h.insert("x-fillstore-capacity", HeaderValue::from(capacity));
-            h.insert("x-fillstore-available", HeaderValue::from(available));
+            h.insert("x-tinys3-used", HeaderValue::from(used));
+            h.insert("x-tinys3-capacity", HeaderValue::from(capacity));
+            h.insert("x-tinys3-available", HeaderValue::from(available));
         }
         Ok(local(r))
     }
@@ -772,7 +772,7 @@ pub async fn handle(gw: Arc<Gateway>, req: Request<Incoming>) -> GResp {
     if !h.contains_key("x-amz-request-id") {
         h.insert("x-amz-request-id", HeaderValue::from_str(&rid).expect("request ids are hex"));
     }
-    h.insert(header::SERVER, HeaderValue::from_static("fillstore"));
+    h.insert(header::SERVER, HeaderValue::from_static("tinys3"));
     if gw.config.access_log {
         let id = header_str(resp.headers(), "x-amz-request-id").unwrap_or(&rid);
         eprintln!("{} {} {} {} {}ms", id, method, raw_path, resp.status().as_u16(), started.elapsed().as_millis());
@@ -1212,7 +1212,7 @@ mod tests {
                         let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
                         buf.drain(..end + 4);
                         if head.starts_with("head ") {
-                            let answer = "HTTP/1.1 404 Not Found\r\nx-fillstore-node: node1\r\nx-fillstore-available: 1000000\r\ncontent-length: 0\r\n\r\n";
+                            let answer = "HTTP/1.1 404 Not Found\r\nx-tinys3-node: node1\r\nx-tinys3-available: 1000000\r\ncontent-length: 0\r\n\r\n";
                             c.write_all(answer.as_bytes()).await.unwrap();
                         } else {
                             // Read the body, then hold the connection without answering.

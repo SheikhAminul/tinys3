@@ -1,11 +1,11 @@
-# fillstore storage node. Keep this file private: `chmod 600`. The server refuses to start otherwise.
+# tinys3 storage node. Keep this file private: `chmod 600`. The server refuses to start otherwise.
 
 # Address to listen on. Add the [tls] section below to serve HTTPS; without it, use a private network
 # or put a TLS proxy in front.
 listen = "0.0.0.0:9000"
 
 # Where objects and the index live. Created with mode 0700 if missing.
-data_dir = "/var/lib/fillstore"
+data_dir = "/var/lib/tinys3"
 
 # The most this node will hold, counting object bytes. Writes past it get 507 InsufficientStorage.
 # kB/MB/GB/TB are powers of 1000; KiB/MiB/GiB/TiB are powers of 1024.
@@ -43,8 +43,8 @@ buckets = ["my-bucket"]
 # TLS 1.2 and 1.3 only. Send SIGHUP to load renewed files without a restart; bad files are refused
 # and the current certificate stays in use.
 # [tls]
-# cert = "/etc/fillstore/cert.pem"
-# key = "/etc/fillstore/key.pem"
+# cert = "/etc/tinys3/cert.pem"
+# key = "/etc/tinys3/key.pem"
 
 # Keys: 16 to 128 letters and digits for the access key, 32 to 128 printable characters for the secret.
 # Generate a secret with:  head -c 32 /dev/urandom | base64

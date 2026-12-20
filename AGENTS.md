@@ -1,8 +1,8 @@
-# Working on fillstore
+# Working on tinys3
 
 Guidance for coding agents (Claude Code, Codex, Cursor and others) and for people new to the code.
 
-fillstore is one Rust binary with two roles: a **node** that stores objects on its own disk and serves a
+tinys3 is one Rust binary with two roles: a **node** that stores objects on its own disk and serves a
 subset of the S3 API, and a **gateway** that gives several nodes one S3 endpoint and fills them in order.
 The project's priorities, in order: security, speed, low CPU and memory use, a small binary. A change that
 trades a higher priority for a lower one needs a strong reason.
@@ -11,7 +11,7 @@ trades a higher priority for a lower one needs a strong reason.
 
 ```sh
 export CARGO_TARGET_DIR=target          # all commands below assume the default target dir
-cargo build --release                   # target/release/fillstore, about 4.3 MB
+cargo build --release                   # target/release/tinys3, about 4.3 MB
 cargo fmt --check                       # rustfmt.toml sets max_width = 160
 cargo clippy --all-targets -- -D warnings
 cargo test                              # unit tests, AWS SigV4 vectors, short randomized tests (seconds)
@@ -24,12 +24,12 @@ Integration suites (need Python 3 with `boto3 awscrt awscli`; the JavaScript sui
 ```sh
 python3 -m venv /tmp/venv && /tmp/venv/bin/pip install boto3 awscrt awscli
 cp tests/node.toml /tmp/node.toml && chmod 600 /tmp/node.toml
-target/release/fillstore serve --config /tmp/node.toml &           # port 9100, data in ./data
+target/release/tinys3 serve --config /tmp/node.toml &           # port 9100, data in ./data
 /tmp/venv/bin/python tests/s3_compat.py http://127.0.0.1:9100       # about 140 checks
-tests/recovery.sh target/release/fillstore /tmp/venv/bin/python     # kill -9, orphans, rebuild-index
-tests/tls.sh target/release/fillstore /tmp/venv/bin/python          # HTTPS, reload, timeouts
-JSTEST=/path/with/node_modules tests/gateway.sh target/release/fillstore /tmp/venv/bin/python
-python3 tests/soak.py target/release/fillstore 12 gateway           # long load test with crashes
+tests/recovery.sh target/release/tinys3 /tmp/venv/bin/python     # kill -9, orphans, rebuild-index
+tests/tls.sh target/release/tinys3 /tmp/venv/bin/python          # HTTPS, reload, timeouts
+JSTEST=/path/with/node_modules tests/gateway.sh target/release/tinys3 /tmp/venv/bin/python
+python3 tests/soak.py target/release/tinys3 12 gateway           # long load test with crashes
 ```
 
 CI (`.github/workflows/ci.yml`) runs all of these except the soak test and the ignored tests. Run the
@@ -76,7 +76,7 @@ suites that touch your change before calling it done; run `tests/gateway.sh` for
 ## Conventions
 
 - Keep dependencies few and with default features off. Adding a crate needs a reason in the commit message;
-  check binary size (`ls -l target/release/fillstore`) before and after.
+  check binary size (`ls -l target/release/tinys3`) before and after.
 - Comments explain why, in plain sentences. Each module starts with a `//!` summary.
 - Errors to clients are S3 error codes from `error.rs`; internal details go to stderr, not to clients.
 - Tests that need a running server go in `tests/`; pure logic gets unit tests next to the code.

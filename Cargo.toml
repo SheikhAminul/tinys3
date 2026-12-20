@@ -1,12 +1,12 @@
 [package]
-name = "fillstore"
+name = "tinys3"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Lightweight self-hosted S3-compatible object storage server in one small binary; a gateway fills capped nodes in order"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-repository = "https://github.com/SheikhAminul/fillstore"
+repository = "https://github.com/SheikhAminul/tinys3"
 keywords = ["s3", "object-storage", "s3-compatible", "self-hosted", "storage-server"]
 categories = ["web-programming::http-server", "filesystem", "command-line-utilities"]
 # Test suites, container and agent files stay in the repository; the crate needs the source and docs.

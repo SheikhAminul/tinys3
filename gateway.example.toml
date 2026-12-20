@@ -1,7 +1,7 @@
-# fillstore gateway. Keep this file private: `chmod 600`. The gateway refuses to start otherwise.
-# Run it with:  fillstore gateway --config gateway.toml
+# tinys3 gateway. Keep this file private: `chmod 600`. The gateway refuses to start otherwise.
+# Run it with:  tinys3 gateway --config gateway.toml
 
-# Address clients connect to. A [tls] section (as in fillstore.example.toml) makes it serve HTTPS.
+# Address clients connect to. A [tls] section (as in tinys3.example.toml) makes it serve HTTPS.
 listen = "0.0.0.0:9000"
 
 # Largest single PUT the gateway accepts (default 5GiB). Keep it no larger than the nodes' own limit.
@@ -17,7 +17,7 @@ listen = "0.0.0.0:9000"
 
 # PEM file of the certificate authorities that signed https nodes' certificates. Without it the system's
 # trusted roots are used.
-# ca_file = "/etc/fillstore/nodes-ca.pem"
+# ca_file = "/etc/tinys3/nodes-ca.pem"
 
 # Must list the same buckets as every node.
 buckets = ["my-bucket"]

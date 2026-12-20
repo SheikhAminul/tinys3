@@ -1,11 +1,11 @@
-# Contributing to fillstore
+# Contributing to tinys3
 
 Bug reports, fixes and S3 compatibility reports are welcome. For security problems, follow
 [SECURITY.md](SECURITY.md) instead of opening an issue.
 
 ## Before you start
 
-fillstore stays small on purpose. Its priorities, in order, are security, speed, low CPU and memory use,
+tinys3 stays small on purpose. Its priorities, in order, are security, speed, low CPU and memory use,
 and a small binary. Features that need a big dependency, background jobs or extra state usually won't fit;
 open an issue to talk it over before writing a large change. The README lists what is left out on purpose.
 

@@ -1,4 +1,4 @@
-//! fillstore: a small S3-compatible object store that fills one capped node before using the next.
+//! tinys3: a small S3-compatible object store that fills one capped node before using the next.
 #![forbid(unsafe_code)]
 
 mod auth;
@@ -42,10 +42,10 @@ const DRAIN: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "usage:
-  fillstore serve --config <file>          run a storage node
-  fillstore gateway --config <file>        run a gateway in front of storage nodes
-  fillstore rebuild-index --data <dir>     rebuild a lost index from the object files
-  fillstore --version";
+  tinys3 serve --config <file>          run a storage node
+  tinys3 gateway --config <file>        run a gateway in front of storage nodes
+  tinys3 rebuild-index --data <dir>     rebuild a lost index from the object files
+  tinys3 --version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -70,7 +70,7 @@ fn main() -> ExitCode {
             None => usage(),
         },
         Some("--version") | Some("-V") => {
-            println!("fillstore {}", env!("CARGO_PKG_VERSION"));
+            println!("tinys3 {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         _ => usage(),
@@ -188,7 +188,7 @@ async fn run<H: Handler>(app: Arc<H>, detail: String) -> ExitCode {
         Err(e) => return fail(&format!("can't listen on {}: {e}", config.listen)),
     };
     let scheme = if tls.is_some() { "https" } else { "http" };
-    eprintln!("fillstore {} listening on {scheme}://{} {detail}", env!("CARGO_PKG_VERSION"), config.listen);
+    eprintln!("tinys3 {} listening on {scheme}://{} {detail}", env!("CARGO_PKG_VERSION"), config.listen);
     if let Some(tls) = &tls {
         let tls = tls.clone();
         let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {

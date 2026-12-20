@@ -465,7 +465,7 @@ mod tests {
             ("DELETE", "/examplebucket/%C3%BCml%C3%A4ut", ""),
             ("GET", "/examplebucket", "uploads&key-marker=k"),
         ] {
-            let mut h = headers(&[("host", "10.0.0.2:9000"), ("x-fillstore-if-mtime", "123")]);
+            let mut h = headers(&[("host", "10.0.0.2:9000"), ("x-tinys3-if-mtime", "123")]);
             sign(AK, SK, method, path, query, &mut h, EMPTY_SHA256, T);
             let a = verify(&c, method, path, query, &h, T + 1000).unwrap();
             assert_eq!(a.access_key, AK);
@@ -475,7 +475,7 @@ mod tests {
             assert!(verify(&c, method, "/examplebucket/other", query, &h, T).is_err());
             assert!(verify(&c, method, path, "max-keys=6", &h, T).is_err());
             let mut t = h.clone();
-            t.insert("x-fillstore-if-mtime", HeaderValue::from_static("124"));
+            t.insert("x-tinys3-if-mtime", HeaderValue::from_static("124"));
             assert_eq!(verify(&c, method, path, query, &t, T).err().unwrap().code, "SignatureDoesNotMatch");
         }
         let mut h = headers(&[("host", "x")]);

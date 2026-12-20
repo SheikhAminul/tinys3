@@ -1,10 +1,10 @@
 #!/bin/sh
 # TLS tests: SDK traffic over HTTPS, protocol versions, bad files, slow handshakes and certificate reload.
-# Usage: tests/tls.sh <fillstore binary> <python with boto3>
+# Usage: tests/tls.sh <tinys3 binary> <python with boto3>
 set -eu
 BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); case $2 in /*) PY=$2 ;; */*) PY=$(pwd)/$2 ;; *) PY=$2 ;; esac
 T=$(cd "$(dirname "$0")" && pwd)
-DIR=$(mktemp -d); trap 'pkill -f "fillstore serve --config $DIR" || true; rm -rf "$DIR"' EXIT
+DIR=$(mktemp -d); trap 'pkill -f "tinys3 serve --config $DIR" || true; rm -rf "$DIR"' EXIT
 cd "$DIR"
 ok() { echo "ok: $1"; }
 

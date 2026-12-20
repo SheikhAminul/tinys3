@@ -84,7 +84,7 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>) -> Resp {
     };
     let h = resp.headers_mut();
     h.insert("x-amz-request-id", HeaderValue::from_str(&rid).expect("request ids are hex"));
-    h.insert(header::SERVER, HeaderValue::from_static("fillstore"));
+    h.insert(header::SERVER, HeaderValue::from_static("tinys3"));
     if app.config.access_log {
         eprintln!("{} {} {} {} {}ms", rid, method, raw_path, resp.status().as_u16(), started.elapsed().as_millis());
     }
@@ -304,8 +304,8 @@ async fn route(app: &Arc<App>, req: Request<Incoming>, ctx: &Ctx<'_>) -> Result<
             Ok(empty(StatusCode::NO_CONTENT))
         }
         Op::DeleteObject => {
-            let if_mtime = match header_str(req.headers(), "x-fillstore-if-mtime") {
-                Some(v) => Some(v.parse::<i64>().map_err(|_| S3Error::invalid_argument("x-fillstore-if-mtime must be a time in milliseconds."))?),
+            let if_mtime = match header_str(req.headers(), "x-tinys3-if-mtime") {
+                Some(v) => Some(v.parse::<i64>().map_err(|_| S3Error::invalid_argument("x-tinys3-if-mtime must be a time in milliseconds."))?),
                 None => None,
             };
             app.store.delete(&bucket, vec![key], if_mtime).await?;
@@ -325,7 +325,7 @@ pub(crate) fn versioning() -> Resp {
 pub(crate) fn list_buckets(config: &Config, started_ms: i64, access_key: &str) -> Resp {
     let key = &config.keys[access_key];
     let mut x = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListAllMyBucketsResult xmlns=\"{XMLNS}\"><Owner><ID>fillstore</ID><DisplayName>fillstore</DisplayName></Owner><Buckets>"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListAllMyBucketsResult xmlns=\"{XMLNS}\"><Owner><ID>tinys3</ID><DisplayName>tinys3</DisplayName></Owner><Buckets>"
     );
     for b in config.buckets.iter().filter(|b| key.access(b).is_some()) {
         let _ = write!(x, "<Bucket><Name>{}</Name><CreationDate>{}</CreationDate></Bucket>", xml_escape(b), iso8601(started_ms));
@@ -349,11 +349,11 @@ fn head_bucket(app: &App, access: Access) -> Resp {
 fn add_usage(app: &App, r: &mut Resp) {
     let u = app.store.usage();
     let h = r.headers_mut();
-    h.insert("x-fillstore-used", HeaderValue::from(u.used));
-    h.insert("x-fillstore-capacity", HeaderValue::from(u.capacity));
-    h.insert("x-fillstore-available", HeaderValue::from(app.store.available()));
+    h.insert("x-tinys3-used", HeaderValue::from(u.used));
+    h.insert("x-tinys3-capacity", HeaderValue::from(u.capacity));
+    h.insert("x-tinys3-available", HeaderValue::from(app.store.available()));
     if let Some(id) = &app.config.node_id {
-        h.insert("x-fillstore-node", HeaderValue::from_str(id).expect("node ids are checked to be plain ASCII"));
+        h.insert("x-tinys3-node", HeaderValue::from_str(id).expect("node ids are checked to be plain ASCII"));
     }
 }
 
@@ -568,7 +568,7 @@ async fn get_object(app: &App, bucket: &str, key: &str, req_h: &HeaderMap, q: &Q
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     set(h, "last-modified", &http_date(meta.mtime))?;
     // Last-Modified has whole seconds; a gateway picks the newest of two copies by this.
-    h.insert("x-fillstore-mtime", HeaderValue::from(meta.mtime));
+    h.insert("x-tinys3-mtime", HeaderValue::from(meta.mtime));
     set(h, "content-type", if meta.content_type.is_empty() { "binary/octet-stream" } else { &meta.content_type })?;
     for (n, v) in &meta.headers {
         set(h, n, v)?;
@@ -1093,9 +1093,7 @@ async fn list_parts(app: &App, bucket: &str, key: &str, q: &Query) -> Result<Res
     if let Some(a) = info.new.checksum_algorithm {
         let _ = write!(x, "<ChecksumAlgorithm>{}</ChecksumAlgorithm><ChecksumType>{}</ChecksumType>", algorithm_name(a), checksum_type_name(info.full_object));
     }
-    x.push_str(
-        "<Initiator><ID>fillstore</ID><DisplayName>fillstore</DisplayName></Initiator><Owner><ID>fillstore</ID><DisplayName>fillstore</DisplayName></Owner>",
-    );
+    x.push_str("<Initiator><ID>tinys3</ID><DisplayName>tinys3</DisplayName></Initiator><Owner><ID>tinys3</ID><DisplayName>tinys3</DisplayName></Owner>");
     for (n, p) in shown {
         let _ = write!(
             x,
@@ -1169,7 +1167,7 @@ pub(crate) fn uploads_xml(bucket: &str, p: &UploadsParams, uploads: &[UploadRow]
     for u in uploads {
         let _ = write!(
             x,
-            "<Upload><Key>{}</Key><UploadId>{}</UploadId><Initiator><ID>fillstore</ID><DisplayName>fillstore</DisplayName></Initiator><Owner><ID>fillstore</ID><DisplayName>fillstore</DisplayName></Owner><StorageClass>STANDARD</StorageClass><Initiated>{}</Initiated>",
+            "<Upload><Key>{}</Key><UploadId>{}</UploadId><Initiator><ID>tinys3</ID><DisplayName>tinys3</DisplayName></Initiator><Owner><ID>tinys3</ID><DisplayName>tinys3</DisplayName></Owner><StorageClass>STANDARD</StorageClass><Initiated>{}</Initiated>",
             enc(u.key),
             xml_escape(u.id),
             iso8601(u.initiated)
@@ -1413,7 +1411,7 @@ mod tests {
     async fn upload_listing_pages_reach_every_upload() {
         let mut r = [0u8; 8];
         crate::util::random(&mut r);
-        let dir = std::env::temp_dir().join(format!("fillstore-ul-{}", crate::util::hex(&r)));
+        let dir = std::env::temp_dir().join(format!("tinys3-ul-{}", crate::util::hex(&r)));
         let config = Config::parse(&format!(
             "listen = \"127.0.0.1:1\"\ndata_dir = \"{}\"\ncapacity = \"1GB\"\nnode_id = \"n1\"\nbuckets = [\"bbb\"]\n[[keys]]\naccess_key = \"AKIAIOSFODNN7EXAMPLE\"\nsecret_key = \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"\nread_write = [\"bbb\"]\n",
             dir.display()

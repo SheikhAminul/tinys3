@@ -190,7 +190,7 @@ impl Config {
         let gateway = match role {
             Role::Node => {
                 if !raw.nodes.is_empty() || raw.gateway_key.is_some() || raw.ca_file.is_some() || raw.multipart_headroom.is_some() {
-                    return Err("config: nodes, gateway_key, ca_file and multipart_headroom belong in a gateway's config; run `fillstore gateway`".into());
+                    return Err("config: nodes, gateway_key, ca_file and multipart_headroom belong in a gateway's config; run `tinys3 gateway`".into());
                 }
                 None
             }
@@ -400,7 +400,7 @@ read_write = ["files"]
     const GW: &str = r#"
 listen = "0.0.0.0:9000"
 buckets = ["files"]
-ca_file = "/etc/fillstore/ca.pem"
+ca_file = "/etc/tinys3/ca.pem"
 multipart_headroom = "1GB"
 [gateway_key]
 access_key = "GATEWAYKEY0000001"
@@ -423,7 +423,7 @@ read_write = ["files"]
         let g = c.gateway.unwrap();
         assert_eq!(g.access_key, "GATEWAYKEY0000001");
         assert_eq!(g.multipart_headroom, 1_000_000_000);
-        assert_eq!(g.ca_file.as_deref(), Some(std::path::Path::new("/etc/fillstore/ca.pem")));
+        assert_eq!(g.ca_file.as_deref(), Some(std::path::Path::new("/etc/tinys3/ca.pem")));
         let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids, ["node1", "node-2"]);
         let (a, b) = (&g.nodes[0], &g.nodes[1]);
@@ -431,7 +431,7 @@ read_write = ["files"]
         assert_eq!((b.https, b.authority.as_str(), b.host.as_str(), b.port), (true, "store2.example.com:9443", "store2.example.com", 9443));
         assert!(c.keys.contains_key("AKIAEXAMPLE000001") && !c.keys.contains_key("GATEWAYKEY0000001"));
         // Defaults: no ca_file, 5 GiB of headroom, the scheme's port.
-        let c = Config::parse_as(&GW.replace("ca_file = \"/etc/fillstore/ca.pem\"\nmultipart_headroom = \"1GB\"\n", ""), Role::Gateway).unwrap();
+        let c = Config::parse_as(&GW.replace("ca_file = \"/etc/tinys3/ca.pem\"\nmultipart_headroom = \"1GB\"\n", ""), Role::Gateway).unwrap();
         let g = c.gateway.unwrap();
         assert_eq!((g.ca_file, g.multipart_headroom), (None, 5 << 30));
         let n = |url: &str| parse_node_url("n", url);

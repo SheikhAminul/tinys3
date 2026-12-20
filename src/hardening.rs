@@ -1,5 +1,5 @@
 //! Long randomized tests. They are ignored by default; run them with `cargo test --release -- --ignored`.
-//! `FILLSTORE_FUZZ_SCALE` multiplies every iteration count (default 1) and `FILLSTORE_FUZZ_SEED` changes the seed.
+//! `TINYS3_FUZZ_SCALE` multiplies every iteration count (default 1) and `TINYS3_FUZZ_SEED` changes the seed.
 //!
 //! With `panic = "abort"` in release builds, a panic on any input would stop the whole server, so every parser
 //! here must turn bad input into an error. Where an input is valid, the tests also check the result.
@@ -21,7 +21,7 @@ struct Rng(u64);
 
 impl Rng {
     fn new(salt: u64) -> Rng {
-        let seed = std::env::var("FILLSTORE_FUZZ_SEED").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0x5eed_f111_5702_e000);
+        let seed = std::env::var("TINYS3_FUZZ_SEED").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0x5eed_f111_5702_e000);
         Rng((seed ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1)
     }
     fn next(&mut self) -> u64 {
@@ -78,7 +78,7 @@ impl Rng {
 }
 
 fn iterations(base: u64) -> u64 {
-    let scale = std::env::var("FILLSTORE_FUZZ_SCALE").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
+    let scale = std::env::var("TINYS3_FUZZ_SCALE").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
     base * scale.max(1)
 }
 
@@ -323,7 +323,7 @@ fn sigv4_signed_requests_verify_and_any_change_fails() {
         let mut h = HeaderMap::new();
         h.insert("host", HeaderValue::from_static("gw.example:9000"));
         for _ in 0..rng.below(4) {
-            let name = rng.pick(&["x-amz-meta-a", "x-amz-meta-b", "content-type", "range", "x-fillstore-if-mtime", "expect"]).to_string();
+            let name = rng.pick(&["x-amz-meta-a", "x-amz-meta-b", "content-type", "range", "x-tinys3-if-mtime", "expect"]).to_string();
             let v = String::from_utf8(rng.pick_r(1, 20, b"abc 0123,;=/-")).unwrap();
             if let Ok(v) = HeaderValue::from_str(&v) {
                 h.append(HeaderName::from_bytes(name.as_bytes()).unwrap(), v);
@@ -1117,7 +1117,7 @@ async fn listing_models_match_a_real_node() {
     use crate::multipart::UploadInfo;
     use crate::store::{NewObject, Options, Store};
     let mut rng = Rng::new(11);
-    let dir = std::env::temp_dir().join(format!("fillstore-model-{}", util::hex(&rng.bytes(8))));
+    let dir = std::env::temp_dir().join(format!("tinys3-model-{}", util::hex(&rng.bytes(8))));
     let store = Store::open(&dir, Options { capacity: 1 << 30, min_free: 0, index_cache: 1 << 20, max_uploads: 10_000, upload_expiry_ms: 86_400_000 }).unwrap();
     let config = Config::parse(&format!(
         "listen = \"127.0.0.1:1\"\ndata_dir = \"{}\"\ncapacity = \"1GB\"\nnode_id = \"node1\"\nbuckets = [\"bbb\"]\n[[keys]]\naccess_key = \"{AK}\"\nsecret_key = \"{SK}\"\nread_write = [\"bbb\"]\n",

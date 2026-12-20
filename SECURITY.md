@@ -11,7 +11,7 @@ ready, with a note in `CHANGELOG.md` and credit to the reporter unless you'd rat
 
 ## Supported versions
 
-fillstore is before 1.0. Only the latest release gets security fixes.
+tinys3 is before 1.0. Only the latest release gets security fixes.
 
 ## Scope
 
@@ -22,7 +22,7 @@ data loss or corruption; TLS problems; and secrets appearing in logs.
 Out of scope: attacks that need the config file or the server's account, and the gateway limits listed in
 the README under "Known limits of the gateway".
 
-## How fillstore is hardened
+## How tinys3 is hardened
 
 See the Security section of the README: SigV4 only, no `unsafe` code, strict input limits, randomized tests
 of every parser, `cargo audit` in development, and TLS 1.2 and 1.3 through rustls.

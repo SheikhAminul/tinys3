@@ -1125,7 +1125,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_writes_batch_and_account() {
         let dir = std::env::temp_dir().join(format!(
-            "fillstore-test-{}",
+            "tinys3-test-{}",
             hex(&{
                 let mut b = [0u8; 8];
                 random(&mut b);
@@ -1175,7 +1175,7 @@ mod tests {
     async fn capacity_holds_under_concurrent_commits() {
         let mut r = [0u8; 8];
         random(&mut r);
-        let dir = std::env::temp_dir().join(format!("fillstore-cap-{}", hex(&r)));
+        let dir = std::env::temp_dir().join(format!("tinys3-cap-{}", hex(&r)));
         let s = Store::open(&dir, opts(1 << 20)).unwrap();
         for round in 0..20 {
             let mut tasks = Vec::new();
@@ -1216,7 +1216,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn multipart_lifecycle() {
         let dir = std::env::temp_dir().join(format!(
-            "fillstore-mp-{}",
+            "tinys3-mp-{}",
             hex(&{
                 let mut b = [0u8; 8];
                 random(&mut b);

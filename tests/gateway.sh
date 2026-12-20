@@ -1,6 +1,6 @@
 #!/bin/sh
 # Gateway tests: two storage nodes behind a gateway, over plain HTTP and over TLS.
-# Usage: tests/gateway.sh <fillstore binary> <python with boto3>
+# Usage: tests/gateway.sh <tinys3 binary> <python with boto3>
 # Set JSTEST to a folder with the JS SDK packages installed to also run tests/js_compat.mjs through the gateway.
 set -eu
 BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); PY=$2

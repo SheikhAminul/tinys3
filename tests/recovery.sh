@@ -1,9 +1,9 @@
 #!/bin/sh
 # Crash and recovery tests: kill -9 mid-upload, orphan files, a lost index, and clean restarts.
-# Usage: tests/recovery.sh <fillstore binary> <python with boto3>
+# Usage: tests/recovery.sh <tinys3 binary> <python with boto3>
 set -eu
 BIN=$1; PY=$2
-DIR=$(mktemp -d); trap 'pkill -f "fillstore serve --config $DIR" || true; rm -rf "$DIR"' EXIT
+DIR=$(mktemp -d); trap 'pkill -f "tinys3 serve --config $DIR" || true; rm -rf "$DIR"' EXIT
 sed "s|./data|$DIR/data|; s|9100|9111|" "$(dirname "$0")/node.toml" > "$DIR/node.toml"; chmod 600 "$DIR/node.toml"
 EP=http://127.0.0.1:9111
 start() { "$BIN" serve --config "$DIR/node.toml" >> "$DIR/log" 2>&1 & echo $! > "$DIR/pid"; sleep 0.5; }
@@ -13,7 +13,7 @@ import sys, boto3, hashlib
 from botocore.config import Config
 ep = sys.argv[1]
 s3 = boto3.client("s3", endpoint_url=ep, aws_access_key_id="TESTACCESSKEY0001", aws_secret_access_key="testsecretkey-0123456789abcdefghijklmn", region_name="us-east-1", config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 1}))
-def used(): return int(s3.head_bucket(Bucket="tare")["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-used"])
+def used(): return int(s3.head_bucket(Bucket="tare")["ResponseMetadata"]["HTTPHeaders"]["x-tinys3-used"])
 def listed(): return sum(o["Size"] for p in s3.get_paginator("list_objects_v2").paginate(Bucket="tare") for o in p.get("Contents", []))
 '
 ok() { echo "ok: $1"; }

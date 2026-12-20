@@ -1,11 +1,11 @@
-# fillstore
+# tinys3
 
 **Lightweight, self-hosted S3-compatible object storage in one 4.3 MB Rust binary.** Run it on each storage
-server to get an S3 API on that server's disk with a fixed capacity, and put the fillstore gateway in front to
+server to get an S3 API on that server's disk with a fixed capacity, and put the tinys3 gateway in front to
 use several servers as one endpoint that fills them in order: the first until its cap, then the next. Deleted
 space on an earlier server is used again straight away.
 
-[![CI](https://github.com/SheikhAminul/fillstore/actions/workflows/ci.yml/badge.svg)](https://github.com/SheikhAminul/fillstore/actions/workflows/ci.yml)
+[![CI](https://github.com/SheikhAminul/tinys3/actions/workflows/ci.yml/badge.svg)](https://github.com/SheikhAminul/tinys3/actions/workflows/ci.yml)
 ![Licence: MIT or Apache-2.0](https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue)
 ![Rust 1.90+](https://img.shields.io/badge/rust-1.90%2B-orange)
 
@@ -19,31 +19,31 @@ JavaScript v3 and aws4fetch.
 ## Why
 
 The existing small S3 servers either don't place data by filling nodes in order, need hundreds of MB of
-RAM, or carry licences and security records that don't fit. fillstore aims to be:
+RAM, or carry licences and security records that don't fit. tinys3 aims to be:
 
 1. **Secure:** SigV4 only, every byte checked, no `unsafe` code, strict input limits.
 2. **Fast:** async I/O, one copy per byte on reads, small objects read and written in one disk trip.
 3. **Light on CPU and RAM:** about 7 MB of memory when idle, 27 MB at peak in the tests below.
 4. **Small:** one 4.3 MB binary (node and gateway), no runtime dependencies beyond the C library.
 
-Use fillstore when you want plain object storage for an application on one or a few servers, with each
+Use tinys3 when you want plain object storage for an application on one or a few servers, with each
 server's share capped. Use something else when you need replication or erasure coding across servers,
 versioning, object lock, IAM policies or a web console.
 
 ## Compared with other self-hosted S3 servers
 
-fillstore keeps a narrow feature set so it can stay small. Other servers do much more; this table is about
+tinys3 keeps a narrow feature set so it can stay small. Other servers do much more; this table is about
 footprint and placement only.
 
 | Server | Language | Licence | Idle memory | How data is placed across servers |
 | --- | --- | --- | --- | --- |
-| fillstore | Rust | MIT or Apache-2.0 | 6.6 MB per node, 5.3 MB gateway | Fills servers in order, each up to its cap |
+| tinys3 | Rust | MIT or Apache-2.0 | 6.6 MB per node, 5.3 MB gateway | Fills servers in order, each up to its cap |
 | [Garage](https://garagehq.deuxfleurs.fr/) | Rust | AGPL-3.0 | about 53 MB | Spreads by capacity weight; one copy per object is documented as for testing only |
 | [RustFS](https://github.com/rustfs/rustfs) | Rust | Apache-2.0 | about 345 MB | Distributed pools |
 | MinIO | Go | AGPL-3.0 | about 424 MB | Server pools; community repository archived in April 2026 |
 | [SeaweedFS](https://github.com/seaweedfs/seaweedfs) | Go | Apache-2.0 | about 804 MB (three processes) | Volume servers |
 
-fillstore's figures are from [Measured performance](#measured-performance). The others are from one
+tinys3's figures are from [Measured performance](#measured-performance). The others are from one
 [independent benchmark](https://gist.github.com/komsit37/7029089c05b741931dd21ac49687dd4b) (March 2026), on
 a different machine, so compare them only roughly.
 
@@ -52,21 +52,21 @@ a different machine, so compare them only roughly.
 Install with Cargo (Rust 1.90 or newer), or build from a clone with `cargo build --release`:
 
 ```sh
-cargo install --locked --git https://github.com/SheikhAminul/fillstore
+cargo install --locked --git https://github.com/SheikhAminul/tinys3
 ```
 
-Then write a config from [fillstore.example.toml](fillstore.example.toml) and start a node:
+Then write a config from [tinys3.example.toml](tinys3.example.toml) and start a node:
 
 ```sh
-cp fillstore.example.toml fillstore.toml   # set capacity, buckets and keys
-chmod 600 fillstore.toml                   # required: the file holds secrets
-fillstore serve --config fillstore.toml
+cp tinys3.example.toml tinys3.toml   # set capacity, buckets and keys
+chmod 600 tinys3.toml                   # required: the file holds secrets
+tinys3 serve --config tinys3.toml
 ```
 
 For several nodes behind one endpoint, run a gateway too (see [Gateway](#gateway)):
 
 ```sh
-fillstore gateway --config gateway.toml
+tinys3 gateway --config gateway.toml
 ```
 
 Any S3 client works with path-style addressing:
@@ -83,8 +83,8 @@ new S3Client({ endpoint: "http://127.0.0.1:9000", region: "us-east-1", forcePath
 Other commands:
 
 ```sh
-fillstore rebuild-index --data /var/lib/fillstore   # rebuild a lost or damaged index from the object files
-fillstore --version
+tinys3 rebuild-index --data /var/lib/tinys3   # rebuild a lost or damaged index from the object files
+tinys3 --version
 ```
 
 ## S3 support
@@ -102,11 +102,11 @@ fillstore --version
 | CopyObject, UploadPartCopy, versioning, ACLs, tagging, lifecycle | Not yet. Returns 501 NotImplemented rather than silently ignoring |
 | SigV2, virtual-hosted bucket names | No. SigV4 and path-style only |
 
-`HeadBucket` also returns `x-fillstore-used` and `x-fillstore-capacity` to keys that can write.
+`HeadBucket` also returns `x-tinys3-used` and `x-tinys3-capacity` to keys that can write.
 
 ## Gateway
 
-`fillstore gateway --config gateway.toml` (see [gateway.example.toml](gateway.example.toml)) serves the same
+`tinys3 gateway --config gateway.toml` (see [gateway.example.toml](gateway.example.toml)) serves the same
 S3 API from one endpoint in front of several nodes. A new object goes to the first node in the list with room
 for it; an overwrite stays on the node that holds the key if it still fits there. Space freed by deletes on an
 earlier node is used again for the next write.
@@ -140,7 +140,7 @@ Where the gateway differs from a single node:
   write, the answer is 503 so the client retries and the gateway picks again.
 - **DeleteObjects** goes to every node; the answer is passed on if all nodes agree, else 503. It must be sent
   with a Content-Length (not `aws-chunked`).
-- **HeadBucket** sums `x-fillstore-used` and `x-fillstore-capacity` over all nodes. Other `x-fillstore-*`
+- **HeadBucket** sums `x-tinys3-used` and `x-tinys3-capacity` over all nodes. Other `x-tinys3-*`
   headers from nodes are removed.
 - **Request ids** are the node's for forwarded requests, the gateway's own for merged answers.
 
@@ -158,7 +158,7 @@ lookup on every write:
 ## Configuration
 
 Each process reads one TOML file, which must be mode 0600 because it holds secret keys. The commented
-examples list every setting: [fillstore.example.toml](fillstore.example.toml) for a node and
+examples list every setting: [tinys3.example.toml](tinys3.example.toml) for a node and
 [gateway.example.toml](gateway.example.toml) for a gateway. The main node settings:
 
 | Setting | Default | Meaning |
@@ -181,13 +181,13 @@ examples list every setting: [fillstore.example.toml](fillstore.example.toml) fo
 - **Docker:** the [Dockerfile](Dockerfile) builds a 49 MB image on distroless, running as uid 65532:
 
   ```sh
-  docker build -t fillstore .
-  sudo chown 65532:65532 fillstore.toml data && chmod 600 fillstore.toml   # data_dir = "/data" in the config
-  docker run -d -p 9000:9000 -v "$PWD/fillstore.toml:/etc/fillstore/fillstore.toml:ro" -v "$PWD/data:/data" fillstore
+  docker build -t tinys3 .
+  sudo chown 65532:65532 tinys3.toml data && chmod 600 tinys3.toml   # data_dir = "/data" in the config
+  docker run -d -p 9000:9000 -v "$PWD/tinys3.toml:/etc/tinys3/tinys3.toml:ro" -v "$PWD/data:/data" tinys3
   ```
 
-- **One copy per object:** fillstore doesn't replicate. Protect each node's disk with RAID or back up its data
-  folder; `fillstore rebuild-index` recreates the index from the object files alone.
+- **One copy per object:** tinys3 doesn't replicate. Protect each node's disk with RAID or back up its data
+  folder; `tinys3 rebuild-index` recreates the index from the object files alone.
 - **Clocks:** keep server clocks in sync (NTP). Requests more than 15 minutes off are refused, and the gateway
   uses modification times to pick the newest copy.
 - **Network:** serve HTTPS with `[tls]` or a proxy, and keep nodes reachable only by the gateway.
@@ -212,7 +212,7 @@ examples list every setting: [fillstore.example.toml](fillstore.example.toml) fo
   private, and SIGHUP loads a renewed certificate (a bad one is refused, the old one stays). Build with
   `--features post-quantum` to use aws-lc and the X25519MLKEM768 key exchange (about 2 MB more).
 - **Dependencies:** `cargo audit` is clean.
-- **Code:** `#![forbid(unsafe_code)]` in fillstore itself. Dependencies are well-known crates (tokio, hyper,
+- **Code:** `#![forbid(unsafe_code)]` in tinys3 itself. Dependencies are well-known crates (tokio, hyper,
   redb, RustCrypto).
 
 ## Durability
@@ -278,13 +278,13 @@ cargo test                                   # unit tests, AWS SigV4 examples, r
 
 # Integration tests against a running node (they expect tests/node.toml):
 cp tests/node.toml /tmp/node.toml && chmod 600 /tmp/node.toml
-./target/release/fillstore serve --config /tmp/node.toml &
+./target/release/tinys3 serve --config /tmp/node.toml &
 python3 tests/s3_compat.py http://127.0.0.1:9100      # needs boto3 and awscrt
 node tests/js_compat.mjs http://127.0.0.1:9100        # needs @aws-sdk/client-s3, @aws-sdk/s3-request-presigner, aws4fetch
-tests/recovery.sh target/release/fillstore python3    # kill -9 mid-upload, orphans, lost index
-tests/gateway.sh target/release/fillstore python3     # two nodes and a gateway, over HTTP and HTTPS
-tests/tls.sh target/release/fillstore python3         # HTTPS, protocol versions, slow handshakes, reload
-python3 tests/soak.py target/release/fillstore 12 gateway  # long mixed load with crashes (node or gateway)
+tests/recovery.sh target/release/tinys3 python3    # kill -9 mid-upload, orphans, lost index
+tests/gateway.sh target/release/tinys3 python3     # two nodes and a gateway, over HTTP and HTTPS
+tests/tls.sh target/release/tinys3 python3         # HTTPS, protocol versions, slow handshakes, reload
+python3 tests/soak.py target/release/tinys3 12 gateway  # long mixed load with crashes (node or gateway)
 cargo test --release -- --ignored                     # long randomized tests (about 3 minutes)
 ```
 
@@ -297,7 +297,7 @@ whole object); `kill -9` during an upload; and rebuilding a lost index.
 
 ## FAQ
 
-**Is fillstore a MinIO alternative?** For applications that store, read, list and delete objects through the
+**Is tinys3 a MinIO alternative?** For applications that store, read, list and delete objects through the
 operations in [S3 support](#s3-support), yes, with a much smaller footprint. It has no versioning,
 replication, IAM policies, lifecycle rules or web console.
 

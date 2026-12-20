@@ -1,4 +1,4 @@
-"""Integration tests against a running fillstore node, using boto3 and raw signed requests.
+"""Integration tests against a running tinys3 node, using boto3 and raw signed requests.
 
 Usage: python3 tests/s3_compat.py http://127.0.0.1:9100 [gateway]
 Expects the bucket `tare` writable by TESTACCESSKEY0001 and readable by READONLYKEY000001 (see tests/node.toml).
@@ -437,12 +437,12 @@ check("small part refused", e and e[0] == "EntityTooSmall", e)
 one = s3.complete_multipart_upload(Bucket=B, Key="mp/small", UploadId=u, MultipartUpload={"Parts": [{"PartNumber": 2, "ETag": b2["ETag"]}]})
 check("single small part completes", s3.get_object(Bucket=B, Key="mp/small")["Body"].read() == b"b" * 10)
 s3.delete_object(Bucket=B, Key="mp/small")
-used0 = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-used"])
+used0 = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-tinys3-used"])
 u = s3.create_multipart_upload(Bucket=B, Key="mp/abort")["UploadId"]
 s3.upload_part(Bucket=B, Key="mp/abort", UploadId=u, PartNumber=1, Body=b"z" * 1000)
-used1 = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-used"])
+used1 = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-tinys3-used"])
 s3.abort_multipart_upload(Bucket=B, Key="mp/abort", UploadId=u)
-used2 = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-used"])
+used2 = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-tinys3-used"])
 check("parts count toward usage", used1 == used0 + 1000 and used2 == used0, (used0, used1, used2))
 check("aborted upload is gone", code(lambda: s3.upload_part(Bucket=B, Key="mp/abort", UploadId=u, PartNumber=1, Body=b"x"))[0] == "NoSuchUpload")
 
@@ -474,11 +474,11 @@ check("no uploads left", not s3.list_multipart_uploads(Bucket=B).get("Uploads"))
 # --- capacity: a full node refuses before reading the body ---------------------
 if GATEWAY:
     h = s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]
-    check("summed usage reported", 0 < int(h["x-fillstore-used"]) < int(h["x-fillstore-capacity"]), h)
+    check("summed usage reported", 0 < int(h["x-tinys3-used"]) < int(h["x-tinys3-capacity"]), h)
     print(f"ok: {passed} checks passed (capacity checks are in tests/gateway.sh)")
     sys.exit(0)
-used = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-used"])
-cap = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-capacity"])
+used = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-tinys3-used"])
+cap = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-tinys3-capacity"])
 check("usage reported", 0 < used < cap)
 room = cap - used
 e = code(lambda: s3.put_object(Bucket=B, Key="t/too-big", Body=b"\0" * (room + 1)))
@@ -487,7 +487,7 @@ s3.put_object(Bucket=B, Key="t/fits", Body=b"\0" * (room - 10))
 check("exact fill", code(lambda: s3.put_object(Bucket=B, Key="t/one-more", Body=b"\0" * 11)) == ("InsufficientStorage", 507))
 s3.delete_object(Bucket=B, Key="t/fits")
 s3.put_object(Bucket=B, Key="t/one-more", Body=b"\0" * 11)
-after = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-fillstore-used"])
+after = int(s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPHeaders"]["x-tinys3-used"])
 check("space reused after delete", after == used + 11, (after, used))
 s3.delete_object(Bucket=B, Key="t/one-more")
 print(f"ok: {passed} checks passed")

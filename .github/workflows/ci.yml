@@ -11,7 +11,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: cargo build --release && ls -l target/release/fillstore
+      - run: cargo build --release && ls -l target/release/tinys3
       - name: Python and JavaScript clients
         run: |
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q boto3 awscrt awscli
@@ -19,14 +19,14 @@ jobs:
       - name: Node tests
         run: |
           cd tests && cp node.toml /tmp/node.toml && chmod 600 /tmp/node.toml && sed -i 's|./data|/tmp/fsdata|' /tmp/node.toml
-          ../target/release/fillstore serve --config /tmp/node.toml & sleep 1
+          ../target/release/tinys3 serve --config /tmp/node.toml & sleep 1
           /tmp/venv/bin/python3 s3_compat.py http://127.0.0.1:9100
           cp js_compat.mjs /tmp/js/ && (cd /tmp/js && node js_compat.mjs http://127.0.0.1:9100)
-      - run: tests/recovery.sh target/release/fillstore /tmp/venv/bin/python3
-      - run: tests/tls.sh target/release/fillstore /tmp/venv/bin/python3
-      - run: JSTEST=/tmp/js tests/gateway.sh target/release/fillstore /tmp/venv/bin/python3
+      - run: tests/recovery.sh target/release/tinys3 /tmp/venv/bin/python3
+      - run: tests/tls.sh target/release/tinys3 /tmp/venv/bin/python3
+      - run: JSTEST=/tmp/js tests/gateway.sh target/release/tinys3 /tmp/venv/bin/python3
   docker:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t fillstore . && docker run --rm fillstore --version
+      - run: docker build -t tinys3 . && docker run --rm tinys3 --version

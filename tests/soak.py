@@ -1,6 +1,6 @@
 """Soak test: a long random mix of S3 requests against a node, or a gateway with two nodes, checked against a model.
 
-Usage: python3 tests/soak.py <fillstore binary> [minutes, default 10] [node|gateway, default node]
+Usage: python3 tests/soak.py <tinys3 binary> [minutes, default 10] [node|gateway, default node]
 Runs with the Python that runs this script (it needs boto3 and urllib3), on ports 9540 to 9542 (set SOAK_PORT
 to move them; SOAK_SEED and SOAK_THREADS change the seed and the number of client threads). Starts its own
 servers in a temporary folder and stops and removes them at the end.
@@ -75,7 +75,7 @@ class FreshPool(urllib3.HTTPConnectionPool):
 
 http = urllib3.PoolManager(maxsize=THREADS * 2, timeout=urllib3.Timeout(connect=5, read=120), retries=False)
 http.pool_classes_by_scheme = {"http": FreshPool}
-DIR = tempfile.mkdtemp(prefix="fillstore-soak-")
+DIR = tempfile.mkdtemp(prefix="tinys3-soak-")
 procs = {}  # name -> Popen
 cpu_done = collections.Counter()  # CPU seconds of earlier runs of each server
 rss = collections.defaultdict(list)  # name -> [kB samples]
@@ -906,7 +906,7 @@ def node_names():
 
 def node_usage(name):
     r = request("HEAD", f"/{B}", target=name)
-    return int(r.headers["x-fillstore-used"]), int(r.headers["x-fillstore-available"])
+    return int(r.headers["x-tinys3-used"]), int(r.headers["x-tinys3-available"])
 
 
 def part_bytes(name):
@@ -1116,7 +1116,7 @@ def main():
             if lines:
                 print(f"{name}.log: {len(lines)} error line(s), first: {lines[0].strip()[:300]}")
         if violations:
-            logs = f"/tmp/fillstore-soak-logs-{SEED}"
+            logs = f"/tmp/tinys3-soak-logs-{SEED}"
             os.makedirs(logs, exist_ok=True)
             for name in procs:
                 shutil.copy(os.path.join(DIR, name + ".log"), logs)
