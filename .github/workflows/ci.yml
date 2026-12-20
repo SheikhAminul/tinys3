@@ -12,19 +12,37 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo build --release && ls -l target/release/tinys3
-      - name: Python and JavaScript clients
+      - name: Python, JavaScript and rclone clients
         run: |
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q boto3 awscrt awscli
           mkdir -p /tmp/js && cd /tmp/js && npm init -y >/dev/null && npm install -q @aws-sdk/client-s3 @aws-sdk/lib-storage @aws-sdk/s3-request-presigner aws4fetch
+          sudo apt-get install -y -q rclone
       - name: Node tests
         run: |
-          cd tests && cp node.toml /tmp/node.toml && chmod 600 /tmp/node.toml && sed -i 's|./data|/tmp/fsdata|' /tmp/node.toml
+          cd tests && cp node.toml /tmp/node.toml && chmod 600 /tmp/node.toml && sed -i 's|./data|/tmp/tsdata|' /tmp/node.toml
           ../target/release/tinys3 serve --config /tmp/node.toml & sleep 1
           /tmp/venv/bin/python3 s3_compat.py http://127.0.0.1:9100
           cp js_compat.mjs /tmp/js/ && (cd /tmp/js && node js_compat.mjs http://127.0.0.1:9100)
       - run: tests/recovery.sh target/release/tinys3 /tmp/venv/bin/python3
       - run: tests/tls.sh target/release/tinys3 /tmp/venv/bin/python3
       - run: JSTEST=/tmp/js tests/gateway.sh target/release/tinys3 /tmp/venv/bin/python3
+      - run: /tmp/venv/bin/python3 tests/ops.py target/release/tinys3
+      - run: tests/rclone.sh target/release/tinys3
+      - name: Disk-full test
+        run: |
+          sudo mkdir -p /mnt/full && sudo mount -t tmpfs -o size=24m tmpfs /mnt/full && sudo chown "$USER" /mnt/full
+          /tmp/venv/bin/python3 tests/diskfull.py target/release/tinys3 /mnt/full
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.90 --profile minimal
+      - run: cargo +1.90 check --locked --all-targets
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
   docker:
     runs-on: ubuntu-latest
     steps:

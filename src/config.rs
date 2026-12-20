@@ -39,6 +39,10 @@ pub struct Config {
     pub index_cache: usize,
     /// Log one line per request to stderr.
     pub access_log: bool,
+    /// Log one JSON object per line instead of plain text.
+    pub log_json: bool,
+    /// Serve Prometheus metrics at `/-/metrics`.
+    pub metrics: bool,
     /// This node's name in a gateway's list; it prefixes upload ids so the gateway can route parts.
     pub node_id: Option<String>,
     /// The most unfinished multipart uploads this node keeps at once.
@@ -102,6 +106,10 @@ struct RawConfig {
     index_cache: Option<String>,
     #[serde(default)]
     access_log: bool,
+    #[serde(default)]
+    log_format: Option<String>,
+    #[serde(default)]
+    metrics: bool,
     #[serde(default)]
     node_id: Option<String>,
     #[serde(default)]
@@ -275,6 +283,11 @@ impl Config {
                 return Err(format!("config: access key `{}` appears twice", k.access_key));
             }
         }
+        let log_json = match raw.log_format.as_deref() {
+            None | Some("text") => false,
+            Some("json") => true,
+            Some(other) => return Err(format!("config: log_format must be \"text\" or \"json\", not {other:?}")),
+        };
         Ok(Config {
             listen,
             data_dir,
@@ -284,6 +297,8 @@ impl Config {
             max_connections,
             index_cache,
             access_log: raw.access_log,
+            log_json,
+            metrics: raw.metrics,
             node_id: raw.node_id,
             max_uploads,
             upload_expiry_ms: expiry_days as i64 * 86_400_000,

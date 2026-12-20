@@ -53,6 +53,6 @@ impl S3Error {
 
 /// Logs an unexpected failure (never with secrets) and turns it into a bare internal error for the client.
 pub fn internal(context: &str, e: impl std::fmt::Display) -> S3Error {
-    eprintln!("error: {context}: {e}");
+    error!("{context}: {e}");
     S3Error::internal()
 }

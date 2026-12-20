@@ -23,8 +23,14 @@ capacity = "50GB"
 # Memory the index may use as cache. Default 32MB.
 # index_cache = "32MB"
 
-# Log one line per request to stderr. Default false.
+# Log one line per request to stderr (id, method, path, status, time, client address). Default false.
 # access_log = false
+
+# "text" (the default) or "json": every log line as one JSON object, for log collectors.
+# log_format = "text"
+
+# Serve Prometheus metrics at /-/metrics. /-/health and /-/ready are always on. Default false.
+# metrics = false
 
 # This node's name in a gateway's node list (1 to 16 letters, digits or hyphens). Set it on every node
 # behind a gateway: it prefixes multipart upload ids so the gateway can send each part to the right node.

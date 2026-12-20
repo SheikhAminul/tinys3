@@ -1,0 +1,57 @@
+# Builds release binaries for Linux. Pushing a tag like v0.2.0 publishes them on a GitHub release with SHA-256
+# sums; running the workflow by hand only builds them, as downloadable artifacts.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+      - name: Package
+        run: |
+          name="tinys3-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
+          case "$GITHUB_REF" in refs/tags/*) ;; *) name="tinys3-${GITHUB_SHA::7}-${{ matrix.target }}" ;; esac
+          mkdir -p "dist/$name"
+          cp target/release/tinys3 README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE tinys3.example.toml gateway.example.toml "dist/$name/"
+          cp -r contrib "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          ./target/release/tinys3 --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz*
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {f=1; next} f && /^## \[/ {exit} f' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --title "tinys3 $version" --notes-file notes.md

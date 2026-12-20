@@ -1,6 +1,6 @@
 # tinys3
 
-**Lightweight, self-hosted S3-compatible object storage in one 4.3 MB Rust binary.** Run it on each storage
+**Lightweight, self-hosted S3-compatible object storage in one 4.4 MB Rust binary.** Run it on each storage
 server to get an S3 API on that server's disk with a fixed capacity, and put the tinys3 gateway in front to
 use several servers as one endpoint that fills them in order: the first until its cap, then the next. Deleted
 space on an earlier server is used again straight away.
@@ -10,12 +10,14 @@ space on an earlier server is used again straight away.
 [![Licence: MIT or Apache-2.0](https://img.shields.io/crates/l/tinys3.svg)](#licence)
 [![Minimum Rust version](https://img.shields.io/crates/msrv/tinys3.svg)](https://www.rust-lang.org/tools/install)
 
-> **Status: feature-complete and tested; not yet proven in production.** The node, gateway, multipart uploads
-> and TLS pass the test suites, randomized tests and 12-minute soak tests with crashes. Try it on your own
-> servers before relying on it. See [Status](#status).
+> **Status: ready for production use (version 0.2).** Every change runs the full test suite in CI: S3
+> compatibility with the AWS CLI, boto3, the AWS SDK for JavaScript and rclone; crash, disk-full and TLS tests;
+> randomized tests of every parser; and a dependency audit. It's young software that keeps one copy of each
+> object, so protect your disks with RAID or backups (see [Before you rely on it](#before-you-rely-on-it)) and
+> report problems in the issue tracker. [How it's tested](#how-its-tested) has the details.
 
 Works with any S3 client that uses SigV4 and path-style URLs; tested with the AWS CLI, boto3, the AWS SDK for
-JavaScript v3 and aws4fetch.
+JavaScript v3, aws4fetch and rclone.
 
 ## Why
 
@@ -25,7 +27,7 @@ RAM, or carry licences and security records that don't fit. tinys3 aims to be:
 1. **Secure:** SigV4 only, every byte checked, no `unsafe` code, strict input limits.
 2. **Fast:** async I/O, one copy per byte on reads, small objects read and written in one disk trip.
 3. **Light on CPU and RAM:** about 7 MB of memory when idle, 27 MB at peak in the tests below.
-4. **Small:** one 4.3 MB binary (node and gateway), no runtime dependencies beyond the C library.
+4. **Small:** one 4.4 MB binary (node and gateway), no runtime dependencies beyond the C library.
 
 Use tinys3 when you want plain object storage for an application on one or a few servers, with each
 server's share capped. Use something else when you need replication or erasure coding across servers,
@@ -147,7 +149,8 @@ tinys3 --version
 | Presigned URLs | GET, HEAD and PUT of single objects, up to 7 days |
 | Upload bodies | Plain, `UNSIGNED-PAYLOAD`, signed SHA-256, and `aws-chunked` with or without chunk signatures and trailing checksums |
 | Multipart upload | Yes. Create, UploadPart, Complete, Abort, ListParts, ListMultipartUploads; COMPOSITE and FULL_OBJECT checksums; unfinished uploads expire after `upload_expiry_days` |
-| CopyObject, UploadPartCopy, versioning, ACLs, tagging, lifecycle | Not yet. Returns 501 NotImplemented rather than silently ignoring |
+| CopyObject, UploadPartCopy | Yes. Metadata `COPY` or `REPLACE`, `x-amz-copy-source-if-match` and `-if-none-match`, source ranges for parts; the source's checksum is verified on the way. Through the gateway, a copy stays on the source's node when it has room and is streamed to another node when it doesn't |
+| Versioning, ACLs, tagging, lifecycle, copy date preconditions | Not yet. Returns 501 NotImplemented rather than silently ignoring |
 | SigV2, virtual-hosted bucket names | No. SigV4 and path-style only |
 
 `HeadBucket` also returns `x-tinys3-used` and `x-tinys3-capacity` to keys that can write.
@@ -219,6 +222,9 @@ examples list every setting: [tinys3.example.toml](tinys3.example.toml) for a no
 | `max_connections` | `256` | Open connections at once |
 | `buckets` | required | Fixed list of bucket names; there is no API to create buckets |
 | `node_id` | none | This node's name in a gateway's node list |
+| `access_log` | `false` | One line per request: id, method, path, status, time, client address |
+| `log_format` | `"text"` | `"json"` writes every log line as one JSON object, for log collectors |
+| `metrics` | `false` | Serve Prometheus metrics at `/-/metrics` |
 | `[tls]` | off | `cert` and `key` PEM files for HTTPS; SIGHUP reloads them |
 | `[[keys]]` | required | Access key, secret, and `read` or `read_write` bucket lists (`"*"` for all) |
 
@@ -266,6 +272,22 @@ docker build -t tinys3 https://github.com/SheikhAminul/tinys3.git
 sudo chown 65532:65532 tinys3.toml data && chmod 600 tinys3.toml   # data_dir = "/data" in the config
 docker run -d -p 9000:9000 -v "$PWD/tinys3.toml:/etc/tinys3/tinys3.toml:ro" -v "$PWD/data:/data" tinys3
 ```
+
+### Health checks and monitoring
+
+Every node and gateway answers these without a signature. They can't clash with a bucket, because bucket names
+can't start with `-`, and they reveal nothing about stored objects.
+
+| Path | Answers |
+| --- | --- |
+| `/-/health` | 200 while the process serves requests: a liveness check |
+| `/-/ready` | 200 when it can do its job, else 503 with the reason. A node checks its index and disk; a gateway checks that every node answers |
+| `/-/metrics` | With `metrics = true`: requests by status class, request time, open connections, uptime and version; a node adds used, capacity, available and free disk bytes; a gateway adds `tinys3_node_up` per node |
+
+Logs go to stderr, which systemd sends to the journal. Server errors, warnings (such as a full disk) and, with
+`access_log = true`, one line per request are written as text or, with `log_format = "json"`, as JSON. Query
+strings are never logged, so presigned signatures stay out of logs. A full disk under the log file doesn't stop
+the server.
 
 ### Before you rely on it
 
@@ -320,7 +342,7 @@ for CPU. Treat these as a first baseline, not a benchmark.
 
 | Measure | Result |
 | --- | --- |
-| Binary size | 4.3 MB (4,329,976 bytes) with the gateway and TLS, stripped, links only libc, libm and libgcc_s |
+| Binary size | 4.4 MB (4,436,088 bytes) with the gateway, TLS and copies, stripped, links only libc, libm and libgcc_s |
 | Memory, idle | 6.6 MB resident |
 | Memory, peak under load | 27 MB (64 connections) |
 | Memory with 100,000 objects | 29 MB peak while writing; index file 16 MB |
@@ -354,7 +376,9 @@ The gateway itself used 5.3 MB of memory idle and 15.6 MB at peak, and about 110
 HEAD (a lookup on both nodes plus the forwarded request), 150 µs per small PUT, and about 6 ms per 10 MB GET
 or PUT (0.6 ms per MB streamed).
 
-## Testing
+## How it's tested
+
+CI runs all of this on every push; see [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
 ```sh
 cargo test                                   # unit tests, AWS SigV4 examples, randomized no-panic tests
@@ -362,21 +386,30 @@ cargo test                                   # unit tests, AWS SigV4 examples, r
 # Integration tests against a running node (they expect tests/node.toml):
 cp tests/node.toml /tmp/node.toml && chmod 600 /tmp/node.toml
 ./target/release/tinys3 serve --config /tmp/node.toml &
-python3 tests/s3_compat.py http://127.0.0.1:9100      # needs boto3 and awscrt
-node tests/js_compat.mjs http://127.0.0.1:9100        # needs @aws-sdk/client-s3, @aws-sdk/s3-request-presigner, aws4fetch
-tests/recovery.sh target/release/tinys3 python3    # kill -9 mid-upload, orphans, lost index
+python3 tests/s3_compat.py http://127.0.0.1:9100   # boto3 and the AWS CLI; needs boto3, awscrt, awscli
+node tests/js_compat.mjs http://127.0.0.1:9100     # needs @aws-sdk/client-s3, @aws-sdk/lib-storage, @aws-sdk/s3-request-presigner, aws4fetch
+tests/recovery.sh target/release/tinys3 python3    # kill -9 mid-upload and mid-part, orphans, lost index
 tests/gateway.sh target/release/tinys3 python3     # two nodes and a gateway, over HTTP and HTTPS
 tests/tls.sh target/release/tinys3 python3         # HTTPS, protocol versions, slow handshakes, reload
-python3 tests/soak.py target/release/tinys3 12 gateway  # long mixed load with crashes (node or gateway)
-cargo test --release -- --ignored                     # long randomized tests (about 3 minutes)
+tests/rclone.sh target/release/tinys3              # rclone copy, check, sync, moves, ranges; node and gateway
+python3 tests/ops.py target/release/tinys3         # health, readiness, metrics, JSON logs
+python3 tests/diskfull.py target/release/tinys3 /mnt/full   # a full file system (a small tmpfs)
+python3 tests/soak.py target/release/tinys3 12 gateway      # long mixed load with crashes (node or gateway)
+cargo test --release -- --ignored                  # long randomized tests (about 3 minutes)
 ```
 
-What the integration tests cover: the AWS CLI, boto3, the AWS SDK for JavaScript v3 and aws4fetch;
-every checksum algorithm; signed and unsigned chunked uploads with trailers; presigned URLs, including
-expired and tampered ones; access control; tampered signatures, bodies and checksums (nothing is stored);
-odd keys; ranges and conditional requests; pagination; DeleteObjects limits and XML entity attacks;
-full-node refusal and space reuse; 64 parallel uploads; racing writers on one key (readers always see a
-whole object); `kill -9` during an upload; and rebuilding a lost index.
+CI also checks formatting and Clippy warnings, builds with the oldest supported Rust (1.90), checks
+dependencies against the RustSec advisory database and a licence policy with cargo-deny, and builds the
+container image.
+
+What the integration tests cover: the AWS CLI (including multipart uploads, server-side multipart copies and
+`mv`), boto3 (including managed copies), the AWS SDK for JavaScript v3, aws4fetch and rclone; every checksum
+algorithm; signed and unsigned chunked uploads with trailers; presigned URLs, including expired and tampered
+ones; access control; tampered signatures, bodies and checksums (nothing is stored); odd keys; ranges and
+conditional requests; pagination; DeleteObjects limits and XML entity attacks; server-side copies within and
+between nodes; full-node refusal and space reuse; a full disk (507, nothing acknowledged is lost, recovery
+once space is back); 64 parallel uploads; racing writers on one key (readers always see a whole object);
+`kill -9` during an upload; rebuilding a lost index; and node failure behind a gateway.
 
 ## FAQ
 
@@ -395,6 +428,9 @@ once.
 
 **How large can an object be?** Up to `max_object_size` (5 GiB by default), sent as one PUT or as a multipart
 upload of up to 10,000 parts. Raise the setting for larger objects.
+
+**How do I monitor it?** Point your load balancer or orchestrator at `/-/ready`, and Prometheus at
+`/-/metrics` with `metrics = true`. See [Health checks and monitoring](#health-checks-and-monitoring).
 
 **Can objects expire automatically?** Not yet; lifecycle rules return 501. Delete them from your application
 or a scheduled job.
@@ -418,12 +454,14 @@ Done:
 - [x] Dependency audit, randomized tests, 12-minute soak tests of node and gateway with crashes
 - [x] Measurements of size, memory, CPU and throughput
 - [x] Published on crates.io
+- [x] Server-side copies (CopyObject, UploadPartCopy), also across nodes
+- [x] Health, readiness and Prometheus metrics endpoints; JSON logs
+- [x] Disk-full handling; rclone, dependency audit and oldest-Rust checks in CI
 
 Next:
 
 - [ ] A trial on real servers and disks
-- [ ] CopyObject
-- [ ] Prebuilt binaries and a published container image
+- [ ] Prebuilt binaries on each tagged release (the workflow is ready) and a published container image
 
 ## Contributing and security
 

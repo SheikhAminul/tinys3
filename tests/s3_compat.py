@@ -14,6 +14,7 @@ import time
 import urllib.parse
 
 import boto3
+import boto3.s3.transfer
 import urllib3
 from botocore.auth import SigV4Auth, S3SigV4QueryAuth
 from botocore.awsrequest import AWSRequest
@@ -262,11 +263,43 @@ check("presigned list refused", http.request("GET", url).status == 403)
 url = s3.generate_presigned_url("get_object", Params={"Bucket": B, "Key": "t/one.bin"}, ExpiresIn=604801)
 check("presigned too long", http.request("GET", url).status in (400, 403))
 
+# --- server-side copy ----------------------------------------------------------
+r = s3.copy_object(Bucket=B, Key="cp/one.bin", CopySource=f"{B}/t/one.bin")
+check("copy etag", r["CopyObjectResult"]["ETag"] == '"%s"' % hashlib.md5(data).hexdigest(), r)
+g = s3.get_object(Bucket=B, Key="cp/one.bin")
+check("copy body", g["Body"].read() == data)
+check("copy keeps metadata", g["Metadata"] == {"owner": "sheikh"} and g["ContentType"] == "application/x-test" and g.get("CacheControl") == "max-age=60", g)
+s3.copy_object(Bucket=B, Key="cp/replaced", CopySource=f"{B}/t/one.bin", MetadataDirective="REPLACE", Metadata={"new": "1"}, ContentType="text/plain")
+g = s3.get_object(Bucket=B, Key="cp/replaced")
+check("copy replace metadata", g["Metadata"] == {"new": "1"} and g["ContentType"] == "text/plain" and "CacheControl" not in g, g)
+check("copy to itself refused", code(lambda: s3.copy_object(Bucket=B, Key="t/one.bin", CopySource=f"{B}/t/one.bin")) == ("InvalidRequest", 400))
+s3.copy_object(Bucket=B, Key="cp/self", CopySource=f"{B}/t/one.bin")
+s3.copy_object(Bucket=B, Key="cp/self", CopySource=f"{B}/cp/self", MetadataDirective="REPLACE", Metadata={"again": "yes"})
+g = s3.get_object(Bucket=B, Key="cp/self")
+check("copy to itself with REPLACE", g["Metadata"] == {"again": "yes"} and g["Body"].read() == data)
+check("copy missing source", code(lambda: s3.copy_object(Bucket=B, Key="cp/x", CopySource=f"{B}/no/such")) == ("NoSuchKey", 404))
+check("copy if-match fails", code(lambda: s3.copy_object(Bucket=B, Key="cp/x", CopySource=f"{B}/t/one.bin", CopySourceIfMatch='"nope"')) == ("PreconditionFailed", 412))
+check("copy if-none-match fails", code(lambda: s3.copy_object(Bucket=B, Key="cp/x", CopySource=f"{B}/t/one.bin", CopySourceIfNoneMatch=etag)) == ("PreconditionFailed", 412))
+check("copy if-match ok", s3.copy_object(Bucket=B, Key="cp/x", CopySource=f"{B}/t/one.bin", CopySourceIfMatch=etag)["ResponseMetadata"]["HTTPStatusCode"] == 200)
+check("copy from an unreadable bucket", code(lambda: s3.copy_object(Bucket=B, Key="cp/x", CopySource="other/a"))[1] == 403)
+check("copy by a read-only key", code(lambda: ro.copy_object(Bucket=B, Key="cp/x", CopySource=f"{B}/t/one.bin"))[1] == 403)
+check("copy to an unknown bucket source", code(lambda: s3.copy_object(Bucket=B, Key="cp/x", CopySource="nosuchbucket/a"))[1] == 404)
+odd = "cp/odd key+ü?&=#%.bin"
+s3.put_object(Bucket=B, Key=odd, Body=b"odd")
+s3.copy_object(Bucket=B, Key="cp/odd copy ü", CopySource={"Bucket": B, "Key": odd})
+check("copy odd keys", s3.get_object(Bucket=B, Key="cp/odd copy ü")["Body"].read() == b"odd")
+s3.put_object(Bucket=B, Key="cp/summed", Body=data, ChecksumAlgorithm="SHA256")
+s3.copy_object(Bucket=B, Key="cp/summed-copy", CopySource=f"{B}/cp/summed")
+g = s3.get_object(Bucket=B, Key="cp/summed-copy", ChecksumMode="ENABLED")
+check("copy keeps the checksum", g.get("ChecksumSHA256") == s3.head_object(Bucket=B, Key="cp/summed", ChecksumMode="ENABLED").get("ChecksumSHA256"), g.keys())
+check("copy request with a body refused", raw("PUT", f"/{B}/cp/x", body=b"abc", headers={"x-amz-copy-source": f"/{B}/t/one.bin"}).status == 400)
+
 # --- unsupported things are refused, not ignored ------------------------------
 check("acl refused", code(lambda: s3.get_object_acl(Bucket=B, Key="t/one.bin"))[1] == 501)
 check("tagging refused", code(lambda: s3.put_object_tagging(Bucket=B, Key="t/one.bin", Tagging={"TagSet": []}))[1] == 501)
 check("part get refused", code(lambda: s3.get_object(Bucket=B, Key="t/one.bin", PartNumber=1))[1] == 501)
-check("copy refused", code(lambda: s3.copy_object(Bucket=B, Key="c", CopySource=f"{B}/t/one.bin"))[1] == 501)
+check("versioned copy refused", code(lambda: s3.copy_object(Bucket=B, Key="c", CopySource={"Bucket": B, "Key": "t/one.bin", "VersionId": "abc"}))[1] == 501)
+check("tagging copy refused", code(lambda: s3.copy_object(Bucket=B, Key="c", CopySource=f"{B}/t/one.bin", TaggingDirective="REPLACE", Tagging="a=b"))[1] == 501)
 check("create bucket refused", code(lambda: s3.create_bucket(Bucket="newone"))[1] == 403)
 check("head bucket", s3.head_bucket(Bucket=B)["ResponseMetadata"]["HTTPStatusCode"] == 200)
 check("location", "LocationConstraint" in s3.get_bucket_location(Bucket=B) or True)
@@ -468,7 +501,30 @@ with tempfile.TemporaryDirectory() as d:
     r = run("cp", f"s3://{B}/mp/cli.bin", dst)
     check("aws cli download", r.returncode == 0 and open(dst, "rb").read() == payload, r.stderr)
     check("aws cli used multipart", s3.head_object(Bucket=B, Key="mp/cli.bin")["ETag"].endswith('-3"'))
+    # Above 8 MB the CLI copies with UploadPartCopy, and mv deletes the source after.
     s3.delete_object(Bucket=B, Key="mp/cli.bin")
+    payload = os.urandom(9 * MB)
+    s3.put_object(Bucket=B, Key="mp/cli.bin", Body=payload)
+    r = run("cp", f"s3://{B}/mp/cli.bin", f"s3://{B}/mp/cli-copy.bin")
+    check("aws cli server-side multipart copy", r.returncode == 0 and s3.get_object(Bucket=B, Key="mp/cli-copy.bin")["Body"].read() == payload, r.stderr)
+    r = run("mv", f"s3://{B}/mp/cli-copy.bin", f"s3://{B}/mp/cli-moved.bin")
+    check("aws cli mv", r.returncode == 0 and code(lambda: s3.head_object(Bucket=B, Key="mp/cli-copy.bin")) == ("404", 404), r.stderr)
+    check("aws cli mv body", s3.get_object(Bucket=B, Key="mp/cli-moved.bin")["Body"].read() == payload)
+    s3.copy({"Bucket": B, "Key": "mp/cli.bin"}, B, "mp/managed.bin", Config=boto3.s3.transfer.TransferConfig(multipart_threshold=5 * MB, multipart_chunksize=5 * MB))
+    check("boto3 managed copy", s3.get_object(Bucket=B, Key="mp/managed.bin")["Body"].read() == payload)
+    # UploadPartCopy by hand: ranges, a checksummed upload, and the errors.
+    u = s3.create_multipart_upload(Bucket=B, Key="mp/pc.bin", ChecksumAlgorithm="CRC32")["UploadId"]
+    p1 = s3.upload_part_copy(Bucket=B, Key="mp/pc.bin", UploadId=u, PartNumber=1, CopySource=f"{B}/mp/cli.bin", CopySourceRange=f"bytes=0-{6 * MB - 1}")
+    check("part copy result", p1["CopyPartResult"]["ETag"] == '"%s"' % hashlib.md5(payload[:6 * MB]).hexdigest() and "ChecksumCRC32" in p1["CopyPartResult"], p1)
+    p2 = s3.upload_part_copy(Bucket=B, Key="mp/pc.bin", UploadId=u, PartNumber=2, CopySource=f"{B}/t/one.bin")
+    check("part copy bad range", code(lambda: s3.upload_part_copy(Bucket=B, Key="mp/pc.bin", UploadId=u, PartNumber=3, CopySource=f"{B}/t/one.bin", CopySourceRange="bytes=0-99999")) == ("InvalidRange", 416))
+    check("part copy malformed range", code(lambda: s3.upload_part_copy(Bucket=B, Key="mp/pc.bin", UploadId=u, PartNumber=3, CopySource=f"{B}/t/one.bin", CopySourceRange="bytes=9-1"))[1] == 400)
+    check("part copy unknown upload", code(lambda: s3.upload_part_copy(Bucket=B, Key="mp/pc.bin", UploadId="x" * 32, PartNumber=1, CopySource=f"{B}/t/one.bin"))[1] == 404)
+    s3.complete_multipart_upload(Bucket=B, Key="mp/pc.bin", UploadId=u, MultipartUpload={"Parts": [
+        {"PartNumber": 1, "ETag": p1["CopyPartResult"]["ETag"], "ChecksumCRC32": p1["CopyPartResult"]["ChecksumCRC32"]},
+        {"PartNumber": 2, "ETag": p2["CopyPartResult"]["ETag"], "ChecksumCRC32": p2["CopyPartResult"]["ChecksumCRC32"]}]})
+    check("part copies complete", s3.get_object(Bucket=B, Key="mp/pc.bin")["Body"].read() == payload[:6 * MB] + data)
+    s3.delete_objects(Bucket=B, Delete={"Objects": [{"Key": k} for k in ["mp/cli.bin", "mp/cli-moved.bin", "mp/managed.bin", "mp/pc.bin"]]})
 check("no uploads left", not s3.list_multipart_uploads(Bucket=B).get("Uploads"))
 
 # --- capacity: a full node refuses before reading the body ---------------------

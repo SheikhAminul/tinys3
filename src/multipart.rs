@@ -269,7 +269,7 @@ impl Store {
             let cutoff = now - self.upload_expiry_ms;
             let n = self.submit(|reply| crate::store::Op::Multipart(Op::Expire { cutoff, reply })).await?;
             if n > 0 {
-                eprintln!("info: removed {n} expired multipart upload(s)");
+                info!("removed {n} expired multipart upload(s)");
             }
         }
         let mut id = [0u8; 16];

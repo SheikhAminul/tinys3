@@ -11,7 +11,7 @@ trades a higher priority for a lower one needs a strong reason.
 
 ```sh
 export CARGO_TARGET_DIR=target          # all commands below assume the default target dir
-cargo build --release                   # target/release/tinys3, about 4.3 MB
+cargo build --release                   # target/release/tinys3, about 4.4 MB
 cargo fmt --check                       # rustfmt.toml sets max_width = 160
 cargo clippy --all-targets -- -D warnings
 cargo test                              # unit tests, AWS SigV4 vectors, short randomized tests (seconds)
@@ -29,10 +29,14 @@ target/release/tinys3 serve --config /tmp/node.toml &           # port 9100, dat
 tests/recovery.sh target/release/tinys3 /tmp/venv/bin/python     # kill -9, orphans, rebuild-index
 tests/tls.sh target/release/tinys3 /tmp/venv/bin/python          # HTTPS, reload, timeouts
 JSTEST=/path/with/node_modules tests/gateway.sh target/release/tinys3 /tmp/venv/bin/python
+tests/rclone.sh target/release/tinys3                            # rclone against a node and a gateway
+/tmp/venv/bin/python tests/ops.py target/release/tinys3          # health, ready, metrics, JSON logs
+/tmp/venv/bin/python tests/diskfull.py target/release/tinys3 DIR # DIR on a small tmpfs (needs root to mount)
 python3 tests/soak.py target/release/tinys3 12 gateway           # long load test with crashes
 ```
 
-CI (`.github/workflows/ci.yml`) runs all of these except the soak test and the ignored tests. Run the
+CI (`.github/workflows/ci.yml`) runs all of these except the soak test and the ignored tests, plus
+cargo-deny (`deny.toml`), a Rust 1.90 build and the container build. Run the
 suites that touch your change before calling it done; run `tests/gateway.sh` for anything in `s3.rs`,
 `auth.rs`, `client.rs` or `gateway.rs`.
 
@@ -51,6 +55,8 @@ suites that touch your change before calling it done; run `tests/gateway.sh` for
 | `src/gateway.rs` | Gateway: lookups, fill-first placement, forwarding, merged listings, stale copy removal |
 | `src/client.rs` | The gateway's pooled HTTP/1.1 client to nodes |
 | `src/tls.rs` | rustls setup and certificate reload |
+| `src/ops.rs` | `/-/health`, `/-/ready`, `/-/metrics` and the request counters |
+| `src/log.rs` | Log lines as text or JSON (`info!`, `warn!`, `error!`, request lines) |
 | `src/body.rs`, `src/error.rs`, `src/util.rs` | Response bodies, S3 errors, small helpers |
 | `src/hardening.rs` | Long randomized tests (ignored by default) |
 | `tests/` | Shell, Python and JavaScript integration suites (not part of the crate package) |
@@ -71,7 +77,9 @@ suites that touch your change before calling it done; run `tests/gateway.sh` for
 - **Unsupported means 501**, never silently ignored.
 - **Bounded everything:** request heads, bodies, XML, keys, metadata, timeouts, connections. New input paths
   need a limit and a randomized no-panic test.
-- **Never log secrets,** signatures or presigned query strings.
+- **Never log secrets,** signatures or presigned query strings. Log with `info!`, `warn!` and `error!` from
+  `log.rs`, never `eprintln!`: those respect `log_format` and don't panic when stderr can't be written.
+- **Operator endpoints live under `/-/`** and are answered before S3 routing; never forward them to a node.
 
 ## Conventions
 

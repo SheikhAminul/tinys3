@@ -301,7 +301,7 @@ fn random_query(rng: &mut Rng) -> String {
     let names = ["list-type", "prefix", "delimiter", "uploads", "partNumber", "uploadId", "max-keys", "a b", "é", "response-content-type"];
     let mut q: Vec<String> = Vec::new();
     for _ in 0..rng.below(5) {
-        let n = util::uri_encode(rng.pick(&names), false);
+        let n = util::uri_encode(rng.pick::<&str>(&names), false);
         let v = util::uri_encode(&rng.string_r(0, 6, &["a", "/", " ", "%", "=", "&", "é", "+"]), false);
         q.push(if v.is_empty() && rng.chance(2) { n } else { format!("{n}={v}") });
     }
@@ -566,7 +566,7 @@ fn sigv4_random_headers_and_dates_never_panic() {
             "zz",
             "",
         ];
-        if let Ok(v) = HeaderValue::from_str(rng.pick(&payloads)) {
+        if let Ok(v) = HeaderValue::from_str(rng.pick::<&str>(&payloads)) {
             h.insert("x-amz-content-sha256", v);
         }
         let path = String::from_utf8_lossy(&rng.pick_r(0, 30, b"/bbb%2Fk\xc3\xa9%zz%ff ")).to_string();
@@ -600,7 +600,7 @@ fn xml_text(s: &str, rng: &mut Rng) -> String {
 }
 
 fn noise(rng: &mut Rng) -> &'static str {
-    rng.pick(&["", "", " ", "\n  ", "<!-- c -->", "<?pi x?>", "<Unknown>z</Unknown>", "<Empty/>"])
+    rng.pick::<&str>(&["", "", " ", "\n  ", "<!-- c -->", "<?pi x?>", "<Unknown>z</Unknown>", "<Empty/>"])
 }
 
 #[test]
@@ -1030,6 +1030,27 @@ fn small_parsers() {
         let _ = util::parse_iso8601(&String::from_utf8_lossy(&ib));
         let _ = util::unhex(&ds);
 
+        // Copy sources and copy ranges never panic, and a range stays inside the object.
+        let mut h = HeaderMap::new();
+        let src = String::from_utf8_lossy(&rng.pick_r(0, 30, b"/abcbbb%2F%C3%A9?versionId=null&x ")).to_string();
+        if let Ok(v) = HeaderValue::from_str(&src) {
+            h.insert("x-amz-copy-source", v);
+        }
+        if rng.chance(3) {
+            h.insert("x-amz-metadata-directive", HeaderValue::from_static("REPLACE"));
+        }
+        if let Ok(c) = s3::copy_source(&h) {
+            assert!(!c.bucket.is_empty() && s3::valid_key(&c.key), "{src:?}");
+        }
+        let range = format!("{}{}-{}", rng.pick(&["bytes=", "bytes= ", "", "x="]), num(&mut rng), num(&mut rng));
+        if let Ok(v) = HeaderValue::from_str(&range) {
+            h.insert("x-amz-copy-source-range", v);
+        }
+        if let Ok((start, len)) = s3::copy_range(&h, size) {
+            assert!(len > 0 || size == 0, "{range:?} of {size}");
+            assert!(start.checked_add(len).is_some_and(|end| end <= size) || (size == 0 && len == 0), "{range:?} of {size} gave {start}+{len}");
+        }
+
         // Node URLs in a gateway's config.
         let url =
             format!("{}{}", rng.pick(&["http://", "https://", "", "ftp://"]), String::from_utf8_lossy(&rng.pick_r(0, 24, b"h.e0123456789:[]/@?# \xc3\xa9")));
@@ -1124,7 +1145,7 @@ async fn listing_models_match_a_real_node() {
         dir.display()
     ))
     .unwrap();
-    let app = s3::App { config, store: store.clone(), started_ms: 0 };
+    let app = s3::App { config, store: store.clone(), started_ms: 0, stats: Default::default() };
     let new = || NewObject { content_type: String::new(), checksum_algorithm: None, headers: vec![] };
     let (mut lists, mut upload_lists) = (0u64, 0u64);
     for _ in 0..iterations(300) {

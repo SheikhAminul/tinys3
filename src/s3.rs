@@ -7,6 +7,7 @@ use crate::chunked::ChunkDecoder;
 use crate::config::{Access, Config};
 use crate::error::{S3Error, internal};
 use crate::multipart::{self, UploadInfo};
+use crate::store::io_err;
 use crate::store::{NewObject, Store};
 use crate::util::{http_date, iso8601, now_ms, request_id, uri_decode, uri_encode, xml_escape};
 use base64::Engine;
@@ -62,6 +63,7 @@ pub struct App {
     pub config: Config,
     pub store: Arc<Store>,
     pub started_ms: i64,
+    pub stats: crate::ops::Stats,
 }
 
 pub(crate) type Resp = Response<Body>;
@@ -76,24 +78,71 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>) -> Resp {
     let rid = request_id();
     let method = req.method().clone();
     let raw_path = req.uri().path().to_string();
+    let remote = req.extensions().get::<crate::Peer>().map(|p| p.0);
     let ctx = Ctx { rid: rid.clone(), path: &raw_path, head: method == Method::HEAD };
     let started = std::time::Instant::now();
-    let mut resp = match route(&app, req, &ctx).await {
-        Ok(r) => r,
-        Err(e) => error_response(&e, &ctx),
+    let mut resp = match crate::ops::endpoint(&raw_path) {
+        Some(e) => operator(&app, &method, e).await,
+        None => match route(&app, req, &ctx).await {
+            Ok(r) => r,
+            Err(e) => error_response(&e, &ctx),
+        },
     };
     let h = resp.headers_mut();
     h.insert("x-amz-request-id", HeaderValue::from_str(&rid).expect("request ids are hex"));
     h.insert(header::SERVER, HeaderValue::from_static("tinys3"));
-    if app.config.access_log {
-        eprintln!("{} {} {} {} {}ms", rid, method, raw_path, resp.status().as_u16(), started.elapsed().as_millis());
-    }
+    finish(&app.stats, app.config.access_log, &rid, &method, &raw_path, resp.status(), resp.headers(), started, remote);
     resp
+}
+
+/// Counts a finished request and logs it if asked.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish(
+    stats: &crate::ops::Stats,
+    log: bool,
+    rid: &str,
+    method: &Method,
+    path: &str,
+    status: StatusCode,
+    headers: &hyper::HeaderMap,
+    started: std::time::Instant,
+    remote: Option<std::net::IpAddr>,
+) {
+    let micros = started.elapsed().as_micros();
+    stats.record(status.as_u16(), micros.min(u64::MAX as u128) as u64);
+    if log {
+        let bytes = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+        crate::log::access(&crate::log::Access { rid, method: method.as_str(), path, status: status.as_u16(), micros, bytes, remote });
+    }
+}
+
+/// `/-/health`, `/-/ready` and `/-/metrics` on a node.
+async fn operator(app: &Arc<App>, method: &Method, e: crate::ops::Endpoint) -> Resp {
+    use crate::ops::{Endpoint, PLAIN, PROMETHEUS, gauge, text};
+    match e {
+        Endpoint::Health => text(method, StatusCode::OK, "ok\n".into(), PLAIN),
+        Endpoint::Ready => match app.store.check().await {
+            Ok(()) => text(method, StatusCode::OK, "ready\n".into(), PLAIN),
+            Err(why) => text(method, StatusCode::SERVICE_UNAVAILABLE, format!("not ready: {why}\n"), PLAIN),
+        },
+        Endpoint::Metrics if app.config.metrics => {
+            let u = app.store.usage();
+            let mut extra = String::new();
+            gauge(&mut extra, "tinys3_used_bytes", "Object bytes stored on this node.", u.used);
+            gauge(&mut extra, "tinys3_capacity_bytes", "The node's configured capacity.", u.capacity);
+            gauge(&mut extra, "tinys3_available_bytes", "Bytes a new object can still use, after capacity and min_free.", app.store.available());
+            if let Ok(free) = app.store.disk_free_now() {
+                gauge(&mut extra, "tinys3_disk_free_bytes", "Free space on the data folder's disk.", free);
+            }
+            text(method, StatusCode::OK, app.stats.render(&extra), PROMETHEUS)
+        }
+        Endpoint::Metrics | Endpoint::Unknown => crate::ops::not_found(method),
+    }
 }
 
 pub(crate) fn error_response(e: &S3Error, ctx: &Ctx) -> Resp {
     if e.status.is_server_error() && e.status != StatusCode::INSUFFICIENT_STORAGE && e.status != StatusCode::NOT_IMPLEMENTED {
-        eprintln!("{} {} {}", ctx.rid, e.code, ctx.path);
+        error!("request {} failed: {} {}", ctx.rid, e.code, ctx.path);
     }
     let body = if ctx.head {
         Body::Empty
@@ -171,6 +220,8 @@ pub(crate) enum Op {
     ListParts,
     UploadPart,
     PutObject,
+    CopyObject,
+    UploadPartCopy,
     CreateUpload,
     CompleteUpload,
     AbortUpload,
@@ -249,7 +300,27 @@ pub(crate) fn admit(config: &Config, method: &Method, raw_path: &str, raw_query:
             return Err(S3Error::new(StatusCode::BAD_REQUEST, "KeyTooLongError", "Keys must be 1 to 1024 bytes of UTF-8 without control characters."));
         }
         if headers.contains_key("x-amz-copy-source") {
-            return Err(S3Error::not_implemented());
+            // Presigned links never copy.
+            if *method != Method::PUT {
+                return Err(method_not_allowed());
+            }
+            if auth.presigned {
+                return Err(S3Error::access_denied());
+            }
+            let src = copy_source(headers)?;
+            if !config.buckets.contains(&src.bucket) {
+                return Err(S3Error::no_bucket());
+            }
+            key_cfg.access(&src.bucket).ok_or_else(S3Error::access_denied)?;
+            if query.has("uploadId") || query.has("partNumber") {
+                return Ok(Admitted { op: Op::UploadPartCopy, auth, query, bucket, key, access });
+            }
+            if src.bucket == bucket && src.key == key && !src.replace {
+                return Err(S3Error::invalid_request(
+                    "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.",
+                ));
+            }
+            return Ok(Admitted { op: Op::CopyObject, auth, query, bucket, key, access });
         }
         let upload_id = query.has("uploadId");
         match *method {
@@ -296,6 +367,8 @@ async fn route(app: &Arc<App>, req: Request<Incoming>, ctx: &Ctx<'_>) -> Result<
         Op::GetObject | Op::HeadObject => get_object(app, &bucket, &key, req.headers(), &query, op == Op::HeadObject).await,
         Op::UploadPart => upload_part(app, &bucket, &key, &query, req, auth).await,
         Op::PutObject => put_object(app, &bucket, &key, req, auth).await,
+        Op::CopyObject => copy_object(app, &bucket, &key, req).await,
+        Op::UploadPartCopy => upload_part_copy(app, &bucket, &key, &query, req).await,
         Op::CreateUpload => create_upload(app, &bucket, &key, req.headers()).await,
         Op::CompleteUpload => complete_upload(app, &bucket, &key, &query, req, &auth).await,
         Op::AbortUpload => {
@@ -694,7 +767,7 @@ pub(crate) fn body_size(h: &HeaderMap, auth: &auth::Auth, max: u64) -> Result<(O
 }
 
 /// Headers kept with an object: its content type, and the stored and user metadata headers.
-fn stored_headers(h: &HeaderMap) -> Result<(String, Vec<(String, String)>), S3Error> {
+pub(crate) fn stored_headers(h: &HeaderMap) -> Result<(String, Vec<(String, String)>), S3Error> {
     let mut headers = Vec::new();
     let mut meta_bytes = 0;
     for (name, value) in h {
@@ -841,9 +914,194 @@ async fn put_object(app: &App, bucket: &str, key: &str, req: Request<Incoming>, 
     let meta = app.store.commit(upload, bucket, key, new, sum.map(|(_, v)| v), if_none_match).await?;
     let mut r = empty(StatusCode::OK);
     r.headers_mut().insert(header::ETAG, HeaderValue::from_str(&meta.etag()).expect("etags are hex"));
+    r.headers_mut().insert("x-tinys3-mtime", HeaderValue::from(meta.mtime));
     if let Some((a, v)) = meta.checksum_value() {
         set(r.headers_mut(), a.header(), &v)?;
     }
+    add_usage(app, &mut r);
+    Ok(r)
+}
+
+/// Where a CopyObject reads from, and whether it replaces the metadata.
+pub(crate) struct CopySource {
+    pub bucket: String,
+    pub key: String,
+    pub replace: bool,
+}
+
+/// Reads `x-amz-copy-source` (`bucket/key`, URL-encoded, optionally with a leading `/` and `?versionId=null`)
+/// and `x-amz-metadata-directive`, and refuses the copy options this server doesn't support.
+pub(crate) fn copy_source(h: &HeaderMap) -> Result<CopySource, S3Error> {
+    let raw = header_str(h, "x-amz-copy-source")
+        .ok_or_else(|| S3Error::invalid_argument("Copy Source must mention the source bucket and key: sourcebucket/sourcekey."))?;
+    let (path, version) = raw.split_once('?').unwrap_or((raw, ""));
+    match version {
+        "" | "versionId=null" => {}
+        v if v.starts_with("versionId=") => return Err(S3Error::not_implemented()),
+        _ => return Err(S3Error::invalid_argument("Copy Source must mention the source bucket and key: sourcebucket/sourcekey.")),
+    }
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let bad = || S3Error::invalid_argument("Copy Source must mention the source bucket and key: sourcebucket/sourcekey.");
+    let (b, k) = path.split_once('/').ok_or_else(bad)?;
+    let (bucket, key) = (uri_decode(b).ok_or_else(bad)?, uri_decode(k).ok_or_else(bad)?);
+    if bucket.is_empty() || !valid_key(&key) {
+        return Err(bad());
+    }
+    let replace = match header_str(h, "x-amz-metadata-directive") {
+        None => false,
+        Some(v) if v.eq_ignore_ascii_case("COPY") => false,
+        Some(v) if v.eq_ignore_ascii_case("REPLACE") => true,
+        Some(_) => return Err(S3Error::invalid_argument("Unknown metadata directive.")),
+    };
+    // Tags aren't stored, and date preconditions aren't supported: refuse rather than ignore them.
+    let tagging = header_str(h, "x-amz-tagging-directive").is_some_and(|v| v.eq_ignore_ascii_case("REPLACE")) || h.contains_key("x-amz-tagging");
+    if tagging || h.contains_key("x-amz-copy-source-if-modified-since") || h.contains_key("x-amz-copy-source-if-unmodified-since") {
+        return Err(S3Error::not_implemented());
+    }
+    Ok(CopySource { bucket, key, replace })
+}
+
+/// `x-amz-copy-source-if-match` and `-if-none-match` against the source's ETag. Both fail with 412.
+pub(crate) fn copy_preconditions(h: &HeaderMap, etag: &str) -> Result<(), S3Error> {
+    let bare = etag.trim_matches('"');
+    let matches = |list: &str| list.split(',').map(|t| t.trim().trim_matches('"')).any(|t| t == "*" || t == bare);
+    let failed =
+        header_str(h, "x-amz-copy-source-if-match").is_some_and(|l| !matches(l)) || header_str(h, "x-amz-copy-source-if-none-match").is_some_and(matches);
+    if failed {
+        return Err(S3Error::new(StatusCode::PRECONDITION_FAILED, "PreconditionFailed", "At least one of the preconditions you specified did not hold."));
+    }
+    Ok(())
+}
+
+/// The answer to a CopyObject.
+pub(crate) fn copy_result(etag: &str, mtime: i64, checksum: Option<(Algorithm, String)>) -> Resp {
+    let mut x = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CopyObjectResult xmlns=\"{XMLNS}\"><ETag>{}</ETag><LastModified>{}</LastModified>",
+        xml_escape(etag),
+        iso8601(mtime)
+    );
+    if let Some((a, v)) = checksum {
+        let tag = checksum_tag(a);
+        let _ = write!(x, "<ChecksumType>FULL_OBJECT</ChecksumType><{tag}>{}</{tag}>", xml_escape(&v));
+    }
+    x.push_str("</CopyObjectResult>");
+    xml_response(x)
+}
+
+/// CopyObject within this node: the source's bytes are read and written to a new object file, checked against the
+/// source's checksum on the way, and committed like any upload.
+async fn copy_object(app: &App, bucket: &str, key: &str, req: Request<Incoming>) -> Result<Resp, S3Error> {
+    let (parts, mut body) = req.into_parts();
+    let h = &parts.headers;
+    if declared_length(h, "content-length")?.is_some_and(|l| l > 0) || next_chunk(&mut body).await?.is_some() {
+        return Err(S3Error::invalid_request("A copy request has no body."));
+    }
+    let src = copy_source(h)?;
+    let (meta, file) = app.store.open_object(&src.bucket, &src.key).await?.ok_or_else(S3Error::no_key)?;
+    copy_preconditions(h, &meta.etag())?;
+    if meta.size > app.config.max_object_size {
+        return Err(S3Error::new(StatusCode::BAD_REQUEST, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed size."));
+    }
+    let (content_type, headers) = if src.replace { stored_headers(h)? } else { (meta.content_type.clone(), meta.headers.clone()) };
+    // A full-object checksum is recomputed and must match, which also catches a damaged source file. A
+    // multipart (composite) checksum can't carry over to a single object, so the same algorithm is computed fresh.
+    let algorithm = meta.checksum.as_ref().map(|(a, _)| *a);
+    let expected = meta.checksum.as_ref().filter(|_| !meta.composite).map(|(_, v)| v.clone());
+    let (upload, sum) = copy_bytes(app, file, 0, meta.size, algorithm).await?;
+    if let (Some(e), Some(s)) = (&expected, &sum)
+        && e != s
+    {
+        return Err(internal("copying an object", format!("the source {}/{} doesn't match its stored checksum", src.bucket, src.key)));
+    }
+    let new = NewObject { content_type, checksum_algorithm: algorithm, headers };
+    let copied = app.store.commit(upload, bucket, key, new, sum, false).await?;
+    let mut r = copy_result(&copied.etag(), copied.mtime, copied.checksum_value());
+    add_usage(app, &mut r);
+    Ok(r)
+}
+
+/// Reads `len` bytes of an object file from `start` into a new upload, computing `algorithm`'s checksum.
+async fn copy_bytes(
+    app: &App,
+    file: std::fs::File,
+    start: u64,
+    len: u64,
+    algorithm: Option<Algorithm>,
+) -> Result<(crate::store::Upload, Option<Vec<u8>>), S3Error> {
+    let mut hasher = algorithm.map(Hasher::new);
+    let mut upload = app.store.begin_upload(len).await?;
+    let file = Arc::new(file);
+    let mut done = 0u64;
+    while done < len {
+        let n = (len - done).min(crate::body::READ_SIZE as u64) as usize;
+        let (f, at) = (file.clone(), start + done);
+        let chunk = tokio::task::spawn_blocking(move || crate::body::read_exact_at(&f, at, n))
+            .await
+            .map_err(|e| internal("copy task", e))?
+            .map_err(io_err("reading the copy source"))?;
+        if let Some(s) = hasher.as_mut() {
+            s.update(&chunk);
+        }
+        upload.write(&chunk).await?;
+        done += n as u64;
+    }
+    Ok((upload, hasher.map(Hasher::finish)))
+}
+
+/// `x-amz-copy-source-range: bytes=first-last` within an object of `size` bytes, as (start, length).
+pub(crate) fn copy_range(h: &HeaderMap, size: u64) -> Result<(u64, u64), S3Error> {
+    let Some(v) = header_str(h, "x-amz-copy-source-range") else { return Ok((0, size)) };
+    let bad = || {
+        S3Error::invalid_argument(
+            "The x-amz-copy-source-range value must be of the form bytes=first-last where first and last are the zero-based offsets of the first and last bytes to copy",
+        )
+    };
+    let (a, b) = v.strip_prefix("bytes=").and_then(|r| r.split_once('-')).ok_or_else(bad)?;
+    let (a, b): (u64, u64) = (a.parse().map_err(|_| bad())?, b.parse().map_err(|_| bad())?);
+    if a > b {
+        return Err(bad());
+    }
+    if b >= size {
+        return Err(S3Error::new(StatusCode::RANGE_NOT_SATISFIABLE, "InvalidRange", "The requested range is not satisfiable"));
+    }
+    Ok((a, b - a + 1))
+}
+
+/// The answer to an UploadPartCopy.
+pub(crate) fn copy_part_result(etag: &str, mtime: i64, checksum: Option<(Algorithm, String)>) -> Resp {
+    let mut x = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CopyPartResult xmlns=\"{XMLNS}\"><ETag>{}</ETag><LastModified>{}</LastModified>",
+        xml_escape(etag),
+        iso8601(mtime)
+    );
+    if let Some((a, v)) = checksum {
+        let tag = checksum_tag(a);
+        let _ = write!(x, "<{tag}>{}</{tag}>", xml_escape(&v));
+    }
+    x.push_str("</CopyPartResult>");
+    xml_response(x)
+}
+
+/// UploadPartCopy within this node: a range of an object becomes a part of an unfinished upload.
+async fn upload_part_copy(app: &App, bucket: &str, key: &str, q: &Query, req: Request<Incoming>) -> Result<Resp, S3Error> {
+    let number = part_number(q)?;
+    let id = q.get("uploadId").ok_or_else(|| S3Error::invalid_argument("This request needs an uploadId."))?;
+    let (id, info) = find_upload(app, bucket, key, id).await?;
+    let (parts, mut body) = req.into_parts();
+    let h = &parts.headers;
+    if declared_length(h, "content-length")?.is_some_and(|l| l > 0) || next_chunk(&mut body).await?.is_some() {
+        return Err(S3Error::invalid_request("A copy request has no body."));
+    }
+    let src = copy_source(h)?;
+    let (meta, file) = app.store.open_object(&src.bucket, &src.key).await?.ok_or_else(S3Error::no_key)?;
+    copy_preconditions(h, &meta.etag())?;
+    let (start, len) = copy_range(h, meta.size)?;
+    if len > app.config.max_object_size.min(MAX_PART_SIZE) {
+        return Err(S3Error::new(StatusCode::BAD_REQUEST, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed size."));
+    }
+    let (upload, sum) = copy_bytes(app, file, start, len, info.new.checksum_algorithm).await?;
+    let part = app.store.commit_part(upload, id, number, info.new.checksum_algorithm.zip(sum)).await?;
+    let mut r = copy_part_result(&part.etag(), part.mtime, part.checksum.as_ref().map(|(a, v)| (*a, checksum::encode(v))));
     add_usage(app, &mut r);
     Ok(r)
 }
@@ -1419,7 +1677,7 @@ mod tests {
         .unwrap();
         let opts = crate::store::Options { capacity: 1 << 30, min_free: 0, index_cache: 1 << 20, max_uploads: 100, upload_expiry_ms: 86_400_000 };
         let store = Store::open(&dir, opts).unwrap();
-        let app = App { config, store: store.clone(), started_ms: 0 };
+        let app = App { config, store: store.clone(), started_ms: 0, stats: Default::default() };
         let mut ids = Vec::new();
         for i in 0..12 {
             let new = NewObject { content_type: String::new(), checksum_algorithm: None, headers: vec![] };

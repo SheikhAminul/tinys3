@@ -24,6 +24,7 @@ RW = ("TESTACCESSKEY0001", "testsecretkey-0123456789abcdefghijklmn")
 GK = ("GATEWAYKEY0000001", "gatewaysecret-0123456789abcdefghijk")
 B = "tare"
 MB = 1_000_000
+MIB = 1 << 20
 http = urllib3.PoolManager()
 passed = 0
 
@@ -113,6 +114,42 @@ check("node1 got the room back", avail(n1) == 4 * MB)
 new2 = os.urandom(1 * MB)
 gw.put_object(Bucket=B, Key="fill/2", Body=new2)
 check("overwrite with room stays put", where("fill/2") == [1] and body("fill/2") == new2)
+
+# --- server-side copy: on the source's node when it has room, else streamed to another node ---
+check("node1 has 7 MB free", avail(n1) == 7 * MB, avail(n1))
+gw.copy_object(Bucket=B, Key="cp/local", CopySource=f"{B}/fill/3")
+check("copy with room stays on the source's node", where("cp/local") == [1] and body("cp/local") == blobs[3], where("cp/local"))
+meta = os.urandom(2 * MB)
+gw.put_object(Bucket=B, Key="cp/meta", Body=meta, Metadata={"who": "me"}, ContentType="image/png", ChecksumAlgorithm="SHA256")
+check("node1 has 1 MB left", where("cp/meta") == [1] and avail(n1) == 1 * MB, avail(n1))
+r = gw.copy_object(Bucket=B, Key="cp/cross", CopySource=f"{B}/cp/meta")
+check("copy between nodes etag", r["CopyObjectResult"]["ETag"] == '"%s"' % hashlib.md5(meta).hexdigest(), r)
+check("copy between nodes lands on node2", where("cp/cross") == [2], where("cp/cross"))
+g = gw.get_object(Bucket=B, Key="cp/cross", ChecksumMode="ENABLED")
+src_sum = gw.head_object(Bucket=B, Key="cp/meta", ChecksumMode="ENABLED").get("ChecksumSHA256")
+check("copy between nodes keeps body and metadata", g["Body"].read() == meta and g["Metadata"] == {"who": "me"} and g["ContentType"] == "image/png", g)
+check("copy between nodes keeps the checksum", src_sum and g.get("ChecksumSHA256") == src_sum, (src_sum, g.get("ChecksumSHA256")))
+gw.copy_object(Bucket=B, Key="cp/cross-replaced", CopySource=f"{B}/cp/meta", MetadataDirective="REPLACE", Metadata={"new": "yes"}, ContentType="text/plain")
+g = gw.get_object(Bucket=B, Key="cp/cross-replaced")
+check("copy between nodes with REPLACE", g["Metadata"] == {"new": "yes"} and g["ContentType"] == "text/plain" and where("cp/cross-replaced") == [2])
+check("copy between nodes precondition", code(lambda: gw.copy_object(Bucket=B, Key="cp/x", CopySource=f"{B}/cp/meta", CopySourceIfMatch='"nope"')) == ("PreconditionFailed", 412))
+check("failed copy stored nothing", where("cp/x") == [])
+gw.copy_object(Bucket=B, Key="cp/local", CopySource=f"{B}/fill/5")
+check("copy over a key on another node moves it", where("cp/local") == [2] and body("cp/local") == blobs[5], where("cp/local"))
+gw.delete_objects(Bucket=B, Delete={"Objects": [{"Key": k} for k in ["cp/local", "cp/meta", "cp/cross", "cp/cross-replaced"]]})
+check("copies cleaned up", avail(n1) == 7 * MB, avail(n1))
+# A part copied from a source on another node than the upload's.
+src = os.urandom(6 * MB)
+n2.put_object(Bucket=B, Key="cp/src", Body=src)
+u = n1.create_multipart_upload(Bucket=B, Key="cp/assembled")["UploadId"]
+p1 = gw.upload_part_copy(Bucket=B, Key="cp/assembled", UploadId=u, PartNumber=1, CopySource=f"{B}/cp/src", CopySourceRange=f"bytes=0-{5 * MIB - 1}")
+p2 = gw.upload_part_copy(Bucket=B, Key="cp/assembled", UploadId=u, PartNumber=2, CopySource=f"{B}/cp/src", CopySourceRange=f"bytes={5 * MIB}-{6 * MB - 1}")
+check("part copy between nodes etag", p1["CopyPartResult"]["ETag"] == '"%s"' % hashlib.md5(src[:5 * MIB]).hexdigest(), p1)
+gw.complete_multipart_upload(Bucket=B, Key="cp/assembled", UploadId=u, MultipartUpload={"Parts": [
+    {"PartNumber": 1, "ETag": p1["CopyPartResult"]["ETag"]}, {"PartNumber": 2, "ETag": p2["CopyPartResult"]["ETag"]}]})
+check("part copies between nodes complete", where("cp/assembled") == [1] and body("cp/assembled") == src, where("cp/assembled"))
+gw.delete_objects(Bucket=B, Delete={"Objects": [{"Key": "cp/src"}, {"Key": "cp/assembled"}]})
+check("part copy cleaned up", avail(n1) == 7 * MB, avail(n1))
 
 # --- no node with room: 507; the largest that fits goes to the node with that room ---
 a1, a2 = avail(n1), avail(n2)

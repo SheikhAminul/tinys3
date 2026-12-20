@@ -11,6 +11,11 @@ listen = "0.0.0.0:9000"
 # max_connections = 256
 # access_log = false
 
+# "text" (the default) or "json" log lines, and Prometheus metrics at /-/metrics (default false; they include
+# whether each node answers). /-/health and /-/ready are always on; /-/ready is 503 while any node is down.
+# log_format = "text"
+# metrics = false
+
 # A new multipart upload goes to the first node with at least this much room, or else to the node with the
 # most room, because its final size isn't known when it starts. Default 5GiB.
 # multipart_headroom = "5GiB"

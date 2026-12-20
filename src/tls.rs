@@ -51,9 +51,9 @@ impl Tls {
         match load(&self.files) {
             Ok(key) => {
                 *self.resolver.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(key);
-                eprintln!("info: reloaded the TLS certificate from {}", self.files.cert.display());
+                info!("reloaded the TLS certificate from {}", self.files.cert.display());
             }
-            Err(e) => eprintln!("warning: kept the current TLS certificate: {e}"),
+            Err(e) => warn!("kept the current TLS certificate: {e}"),
         }
     }
 }

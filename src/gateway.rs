@@ -48,6 +48,7 @@ pub struct Gateway {
     secret: String,
     headroom: u64,
     started_ms: i64,
+    pub stats: crate::ops::Stats,
 }
 
 /// A response body: one the gateway wrote, or a node's, streamed through.
@@ -106,6 +107,8 @@ fn precondition_failed() -> S3Error {
 struct Probe {
     mtime: Option<i64>,
     available: u64,
+    /// The copy's size, when there is one.
+    size: Option<u64>,
 }
 
 /// A key looked up on every node. `None` marks a node that couldn't answer.
@@ -131,6 +134,10 @@ impl Located {
 
     fn available(&self, node: usize) -> Option<u64> {
         self.0[node].map(|p| p.available)
+    }
+
+    fn size(&self, node: usize) -> Option<u64> {
+        self.0[node]?.size
     }
 }
 
@@ -294,7 +301,15 @@ impl Gateway {
             false => None,
         };
         let nodes = g.nodes.into_iter().map(|a| Node::new(a, tls.clone()).map(Arc::new)).collect::<Result<Vec<_>, _>>()?;
-        Ok(Gateway { config, nodes, access_key: g.access_key, secret: g.secret_key, headroom: g.multipart_headroom, started_ms: now_ms() })
+        Ok(Gateway {
+            config,
+            nodes,
+            access_key: g.access_key,
+            secret: g.secret_key,
+            headroom: g.multipart_headroom,
+            started_ms: now_ms(),
+            stats: Default::default(),
+        })
     }
 
     pub fn describe(&self) -> String {
@@ -310,14 +325,14 @@ impl Gateway {
         let answers = join_all(self.nodes.iter().map(|n| self.call(n, Method::HEAD, &path, "", None))).await;
         for (n, a) in self.nodes.iter().zip(answers) {
             match a {
-                Err(e) => eprintln!("warning: node {}: {e}", n.addr.id),
+                Err(e) => warn!("node {}: {e}", n.addr.id),
                 Ok(a) if a.status != StatusCode::OK => {
-                    eprintln!("warning: node {} answered {} to the gateway's key; give it the gateway key with read_write on every bucket", n.addr.id, a.status)
+                    warn!("node {} answered {} to the gateway's key; give it the gateway key with read_write on every bucket", n.addr.id, a.status)
                 }
                 Ok(a) => {
                     if header_str(&a.headers, "x-tinys3-node") != Some(n.addr.id.as_str()) {
-                        eprintln!(
-                            "warning: node {} reports node_id {:?}; set node_id = \"{}\" on it",
+                        warn!(
+                            "node {} reports node_id {:?}; set node_id = \"{}\" on it",
                             n.addr.id,
                             header_str(&a.headers, "x-tinys3-node").unwrap_or(""),
                             n.addr.id
@@ -382,7 +397,8 @@ impl Gateway {
             return None;
         };
         self.identity(node, &a.headers).ok()?;
-        Some(Probe { mtime, available })
+        let size = if mtime.is_some() { header_num(&a.headers, "content-length") } else { None };
+        Some(Probe { mtime, available, size })
     }
 
     /// Looks a key up on every node at once. `path` is the object's path as the client sent it.
@@ -509,6 +525,161 @@ impl Gateway {
             self.remove_copies(&path, &old).await;
         }
         Ok(relay(resp))
+    }
+
+    /// CopyObject. The copy goes to the source's node when it has room, so the node copies on its own disk and
+    /// checks the client's request itself. Otherwise the gateway streams the source from its node to the first node
+    /// with room, as a PUT signed with the gateway key. Either way, older copies of the destination are removed after.
+    async fn copy(self: &Arc<Self>, req: Request<Incoming>) -> Result<GResp, S3Error> {
+        let (parts, mut body) = req.into_parts();
+        if !read_small(&mut body, body_too_large).await?.is_empty() {
+            return Err(S3Error::invalid_request("A copy request has no body."));
+        }
+        let src = s3::copy_source(&parts.headers)?;
+        let src_path = format!("/{}/{}", uri_encode(&src.bucket, false), uri_encode(&src.key, true));
+        let dst_path = parts.uri.path().to_string();
+        let (sloc, dloc) = tokio::join!(self.locate(&src_path), self.locate(&dst_path));
+        let Some((from, _)) = sloc.newest() else { return Err(if sloc.failed() { slow_down() } else { S3Error::no_key() }) };
+        let Some(size) = sloc.size(from) else { return Err(slow_down()) };
+        if size > self.config.max_object_size {
+            return Err(S3Error::new(StatusCode::BAD_REQUEST, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed size."));
+        }
+        let Some((target, reservation)) = self.place(&dloc, size, Some(from)) else {
+            return Err(if dloc.failed() { slow_down() } else { no_room() });
+        };
+        let resp = if target == from {
+            relay(self.forward(target, Outgoing::new(parts).into_request(ReqBody::Empty)).await?)
+        } else {
+            self.copy_between(from, target, &src_path, &dst_path, &parts.headers, src.replace).await?
+        };
+        drop(reservation);
+        if resp.status() == StatusCode::INSUFFICIENT_STORAGE {
+            return Err(slow_down());
+        }
+        if resp.status().is_success() {
+            let old: Vec<_> = dloc.copies().filter(|c| c.0 != target).collect();
+            self.remove_copies(&dst_path, &old).await;
+        }
+        Ok(resp)
+    }
+
+    /// Reads a copy source from its node with the gateway key, passing on the client's copy preconditions and a
+    /// byte range. Answers with the response head and the body to stream on.
+    async fn read_source(
+        &self,
+        from: usize,
+        src_path: &str,
+        client: &HeaderMap,
+        range: Option<(u64, u64)>,
+    ) -> Result<(hyper::http::response::Parts, NodeBody), S3Error> {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, self.nodes[from].host.clone());
+        h.insert("x-amz-checksum-mode", HeaderValue::from_static("ENABLED"));
+        for (theirs, ours) in [("x-amz-copy-source-if-match", header::IF_MATCH), ("x-amz-copy-source-if-none-match", header::IF_NONE_MATCH)] {
+            if let Some(v) = client.get(theirs) {
+                h.insert(ours, v.clone());
+            }
+        }
+        if let Some((start, len)) = range {
+            let v = format!("bytes={start}-{}", start + len - 1);
+            h.insert(header::RANGE, HeaderValue::from_str(&v).map_err(|_| S3Error::internal())?);
+        }
+        crate::auth::sign(&self.access_key, &self.secret, "GET", src_path, "", &mut h, EMPTY_SHA256, now_ms());
+        let mut get = Request::new(ReqBody::Empty);
+        *get.uri_mut() = Uri::try_from(src_path).map_err(|_| S3Error::internal())?;
+        *get.headers_mut() = h;
+        let source = self.forward(from, get).await?;
+        match source.status() {
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT => Ok(source.into_parts()),
+            StatusCode::PRECONDITION_FAILED | StatusCode::NOT_MODIFIED => Err(precondition_failed()),
+            StatusCode::NOT_FOUND => Err(slow_down()),
+            s => {
+                self.nodes[from].warn(&format!("answered {s} when reading a copy source"));
+                Err(slow_down())
+            }
+        }
+    }
+
+    /// Sends a streamed body to a node as a PUT signed with the gateway key.
+    async fn put_stream(&self, to: usize, path: &str, query: &str, mut h: HeaderMap, body: NodeBody) -> Result<Response<NodeBody>, S3Error> {
+        h.insert(header::HOST, self.nodes[to].host.clone());
+        crate::auth::sign(&self.access_key, &self.secret, "PUT", path, query, &mut h, "UNSIGNED-PAYLOAD", now_ms());
+        let mut put = Request::new(ReqBody::relay(body));
+        *put.method_mut() = Method::PUT;
+        let uri = if query.is_empty() { path.to_string() } else { format!("{path}?{query}") };
+        *put.uri_mut() = Uri::try_from(uri).map_err(|_| S3Error::internal())?;
+        *put.headers_mut() = h;
+        let resp = self.forward(to, put).await?;
+        let status = resp.status();
+        if !status.is_success() && status != StatusCode::INSUFFICIENT_STORAGE {
+            self.nodes[to].warn(&format!("answered {status} to a copy"));
+        }
+        Ok(resp)
+    }
+
+    /// Streams an object from one node into a PUT on another, keeping or replacing its metadata.
+    async fn copy_between(&self, from: usize, to: usize, src_path: &str, dst_path: &str, client: &HeaderMap, replace: bool) -> Result<GResp, S3Error> {
+        let (sp, sbody) = self.read_source(from, src_path, client, None).await?;
+        let Some(len) = header_num::<u64>(&sp.headers, "content-length") else { return Err(slow_down()) };
+        // The new object's headers: the source's, or the client's with REPLACE.
+        let (content_type, stored) = s3::stored_headers(if replace { client } else { &sp.headers })?;
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        if !content_type.is_empty() {
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&content_type).map_err(|_| S3Error::invalid_argument("Invalid content type."))?);
+        }
+        for (n, v) in stored {
+            let name = HeaderName::from_bytes(n.as_bytes()).map_err(|_| S3Error::invalid_argument("Invalid header name."))?;
+            h.append(name, HeaderValue::from_str(&v).map_err(|_| S3Error::invalid_argument("Invalid header value."))?);
+        }
+        // A full-object checksum travels with the bytes, so the receiving node verifies the copy end to end.
+        if header_str(&sp.headers, "x-amz-checksum-type") != Some("COMPOSITE") {
+            for a in crate::checksum::Algorithm::ALL {
+                if let Some(v) = sp.headers.get(a.header()) {
+                    h.insert(a.header(), v.clone());
+                }
+            }
+        }
+        let resp = self.put_stream(to, dst_path, "", h, sbody).await?;
+        if !resp.status().is_success() {
+            return Ok(relay(resp));
+        }
+        let etag = header_str(resp.headers(), "etag").unwrap_or("").to_string();
+        let mtime = header_num(resp.headers(), "x-tinys3-mtime").unwrap_or_else(now_ms);
+        let checksum = crate::checksum::Algorithm::ALL.into_iter().find_map(|a| Some((a, header_str(resp.headers(), a.header())?.to_string())));
+        Ok(local(s3::copy_result(&etag, mtime, checksum)))
+    }
+
+    /// UploadPartCopy. The part goes to the upload's node; the source is copied there by that node when it holds
+    /// it, else streamed from the source's node as an UploadPart signed with the gateway key.
+    async fn copy_part(&self, req: Request<Incoming>, a: &Admitted) -> Result<GResp, S3Error> {
+        let number = s3::part_number(&a.query)?;
+        let upload_id = a.query.get("uploadId").ok_or_else(|| S3Error::invalid_argument("This request needs an uploadId."))?.to_string();
+        let node = self.upload_node(&a.query)?;
+        let (parts, mut body) = req.into_parts();
+        if !read_small(&mut body, body_too_large).await?.is_empty() {
+            return Err(S3Error::invalid_request("A copy request has no body."));
+        }
+        let src = s3::copy_source(&parts.headers)?;
+        let src_path = format!("/{}/{}", uri_encode(&src.bucket, false), uri_encode(&src.key, true));
+        let sloc = self.locate(&src_path).await;
+        let Some((from, _)) = sloc.newest() else { return Err(if sloc.failed() { slow_down() } else { S3Error::no_key() }) };
+        if from == node {
+            return Ok(relay(self.forward(node, Outgoing::new(parts).into_request(ReqBody::Empty)).await?));
+        }
+        let Some(size) = sloc.size(from) else { return Err(slow_down()) };
+        let (start, len) = s3::copy_range(&parts.headers, size)?;
+        let (_, sbody) = self.read_source(from, &src_path, &parts.headers, Some((start, len))).await?;
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        let query = format!("partNumber={number}&uploadId={}", uri_encode(&upload_id, false));
+        let resp = self.put_stream(node, parts.uri.path(), &query, h, sbody).await?;
+        if !resp.status().is_success() {
+            return Ok(relay(resp));
+        }
+        let etag = header_str(resp.headers(), "etag").unwrap_or("").to_string();
+        let checksum = crate::checksum::Algorithm::ALL.into_iter().find_map(|a| Some((a, header_str(resp.headers(), a.header())?.to_string())));
+        Ok(local(s3::copy_part_result(&etag, now_ms(), checksum)))
     }
 
     /// DELETE and DeleteObjects go to every node: a key may have a copy anywhere. Both are idempotent, so a
@@ -761,11 +932,15 @@ pub async fn handle(gw: Arc<Gateway>, req: Request<Incoming>) -> GResp {
     let rid = request_id();
     let method = req.method().clone();
     let raw_path = req.uri().path().to_string();
+    let remote = req.extensions().get::<crate::Peer>().map(|p| p.0);
     let ctx = Ctx { rid: rid.clone(), path: &raw_path, head: method == Method::HEAD };
     let started = std::time::Instant::now();
-    let mut resp = match route(&gw, req, &ctx).await {
-        Ok(r) => r,
-        Err(e) => local(s3::error_response(&e, &ctx)),
+    let mut resp = match crate::ops::endpoint(&raw_path) {
+        Some(e) => local(gw.operator(&method, e).await),
+        None => match route(&gw, req, &ctx).await {
+            Ok(r) => r,
+            Err(e) => local(s3::error_response(&e, &ctx)),
+        },
     };
     let h = resp.headers_mut();
     // A node's response keeps the node's request id, which matches its log.
@@ -773,11 +948,49 @@ pub async fn handle(gw: Arc<Gateway>, req: Request<Incoming>) -> GResp {
         h.insert("x-amz-request-id", HeaderValue::from_str(&rid).expect("request ids are hex"));
     }
     h.insert(header::SERVER, HeaderValue::from_static("tinys3"));
-    if gw.config.access_log {
-        let id = header_str(resp.headers(), "x-amz-request-id").unwrap_or(&rid);
-        eprintln!("{} {} {} {} {}ms", id, method, raw_path, resp.status().as_u16(), started.elapsed().as_millis());
-    }
+    let id = header_str(resp.headers(), "x-amz-request-id").unwrap_or(&rid).to_string();
+    s3::finish(&gw.stats, gw.config.access_log, &id, &method, &raw_path, resp.status(), resp.headers(), started, remote);
     resp
+}
+
+impl Gateway {
+    /// Asks every node's `/-/health`, in parallel, each within a few seconds.
+    async fn probe_nodes(&self) -> Vec<(String, bool)> {
+        let probes = self.nodes.iter().map(|n| async move {
+            let up = matches!(
+                tokio::time::timeout(Duration::from_secs(3), self.call(n, Method::HEAD, "/-/health", "", None)).await,
+                Ok(Ok(a)) if a.status == StatusCode::OK
+            );
+            (n.addr.id.clone(), up)
+        });
+        join_all(probes).await
+    }
+
+    /// `/-/health`, `/-/ready` (every node answers its health check) and `/-/metrics` on a gateway.
+    async fn operator(&self, method: &Method, e: crate::ops::Endpoint) -> s3::Resp {
+        use crate::ops::{Endpoint, PLAIN, PROMETHEUS, text};
+        use std::fmt::Write;
+        match e {
+            Endpoint::Health => text(method, StatusCode::OK, "ok\n".into(), PLAIN),
+            Endpoint::Ready => {
+                let down: Vec<String> = self.probe_nodes().await.into_iter().filter(|(_, up)| !up).map(|(id, _)| id).collect();
+                if down.is_empty() {
+                    text(method, StatusCode::OK, "ready\n".into(), PLAIN)
+                } else {
+                    text(method, StatusCode::SERVICE_UNAVAILABLE, format!("not ready: no answer from node {}\n", down.join(", ")), PLAIN)
+                }
+            }
+            Endpoint::Metrics if self.config.metrics => {
+                let mut extra =
+                    String::from("# HELP tinys3_node_up Whether a storage node answered its health check (1) or not (0).\n# TYPE tinys3_node_up gauge\n");
+                for (id, up) in self.probe_nodes().await {
+                    let _ = writeln!(extra, "tinys3_node_up{{node=\"{id}\"}} {}", up as u8);
+                }
+                text(method, StatusCode::OK, self.stats.render(&extra), PROMETHEUS)
+            }
+            Endpoint::Metrics | Endpoint::Unknown => crate::ops::not_found(method),
+        }
+    }
 }
 
 async fn route(gw: &Arc<Gateway>, req: Request<Incoming>, ctx: &Ctx<'_>) -> Result<GResp, S3Error> {
@@ -793,6 +1006,8 @@ async fn route(gw: &Arc<Gateway>, req: Request<Incoming>, ctx: &Ctx<'_>) -> Resu
         Op::DeleteObjects | Op::DeleteObject => gw.fan_out(req, &a).await,
         Op::GetObject | Op::HeadObject => gw.read(req).await,
         Op::PutObject => gw.put(req, &a).await,
+        Op::CopyObject => gw.copy(req).await,
+        Op::UploadPartCopy => gw.copy_part(req, &a).await,
         Op::CreateUpload => gw.create_upload(req).await,
         Op::UploadPart | Op::ListParts | Op::AbortUpload => gw.to_upload(req, &a).await,
         Op::CompleteUpload => gw.complete(req, &a).await,
@@ -1165,7 +1380,7 @@ mod tests {
 
     #[test]
     fn locates_newest() {
-        let p = |m: Option<i64>| Some(Probe { mtime: m, available: 0 });
+        let p = |m: Option<i64>| Some(Probe { mtime: m, available: 0, size: None });
         let l = Located(vec![p(Some(5)), None, p(Some(9)), p(Some(9))]);
         assert_eq!(l.newest(), Some((2, 9)));
         assert!(l.failed());

@@ -37,6 +37,8 @@ pub enum ReqBody {
     Full(Option<Bytes>),
     /// A client's body passed through, and a signal raised once it has all been read.
     Stream(Incoming, Arc<Notify>),
+    /// Another node's response body passed through (a copy between nodes), with the same signal.
+    Relay(Box<NodeBody>, Arc<Notify>),
 }
 
 impl ReqBody {
@@ -48,10 +50,14 @@ impl ReqBody {
         ReqBody::Stream(b, Arc::new(Notify::new()))
     }
 
+    pub fn relay(b: NodeBody) -> ReqBody {
+        ReqBody::Relay(Box::new(b), Arc::new(Notify::new()))
+    }
+
     /// For a streamed body, what's notified once all of it has been sent on.
     pub fn sent(&self) -> Option<Arc<Notify>> {
         match self {
-            ReqBody::Stream(_, done) => Some(done.clone()),
+            ReqBody::Stream(_, done) | ReqBody::Relay(_, done) => Some(done.clone()),
             _ => None,
         }
     }
@@ -61,22 +67,29 @@ impl ReqBody {
         match self {
             ReqBody::Empty => Some(ReqBody::Empty),
             ReqBody::Full(b) => Some(ReqBody::Full(b.clone())),
-            ReqBody::Stream(..) => None,
+            ReqBody::Stream(..) | ReqBody::Relay(..) => None,
         }
     }
 }
 
 impl HttpBody for ReqBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = io::Error;
 
-    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         match self.get_mut() {
             ReqBody::Empty => Poll::Ready(None),
             ReqBody::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             ReqBody::Stream(s, done) => {
                 let r = Pin::new(&mut *s).poll_frame(cx);
                 // The sender may stop polling as soon as the body reports its end, so check that too.
+                if matches!(r, Poll::Ready(None)) || (r.is_ready() && s.is_end_stream()) {
+                    done.notify_one();
+                }
+                r.map_err(io::Error::other)
+            }
+            ReqBody::Relay(s, done) => {
+                let r = Pin::new(&mut **s).poll_frame(cx);
                 if matches!(r, Poll::Ready(None)) || (r.is_ready() && s.is_end_stream()) {
                     done.notify_one();
                 }
@@ -90,6 +103,7 @@ impl HttpBody for ReqBody {
             ReqBody::Empty => true,
             ReqBody::Full(b) => b.is_none(),
             ReqBody::Stream(s, _) => s.is_end_stream(),
+            ReqBody::Relay(s, _) => s.is_end_stream(),
         }
     }
 
@@ -98,6 +112,7 @@ impl HttpBody for ReqBody {
             ReqBody::Empty => SizeHint::with_exact(0),
             ReqBody::Full(b) => SizeHint::with_exact(b.as_ref().map_or(0, |b| b.len() as u64)),
             ReqBody::Stream(s, _) => s.size_hint(),
+            ReqBody::Relay(s, _) => s.size_hint(),
         }
     }
 }
@@ -154,7 +169,7 @@ impl Node {
         let now = crate::util::now_ms();
         let last = self.last_warning.load(Ordering::Relaxed);
         if now.saturating_sub(last) >= 10_000 && self.last_warning.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            eprintln!("warning: node {}: {what}", self.addr.id);
+            warn!("node {}: {what}", self.addr.id);
         }
     }
 

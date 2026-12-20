@@ -1,17 +1,20 @@
 # tinys3
 
-> tinys3 is a lightweight, self-hosted, S3-compatible object storage server written in Rust: one 4.3 MB
+> tinys3 is a lightweight, self-hosted, S3-compatible object storage server written in Rust: one 4.4 MB
 > binary that runs as a storage node or as a gateway. Each node stores objects on its own disk up to a fixed
 > capacity; the gateway serves several nodes as one S3 endpoint and fills them in order, using freed space on
-> earlier nodes again at once. Licence: MIT OR Apache-2.0. Published on crates.io. Status: feature-complete
-> and tested, not yet proven in production.
+> earlier nodes again at once. Licence: MIT OR Apache-2.0. Published on crates.io. Status: ready for production
+> use; one copy per object, so use RAID or backups.
 
 Key facts:
 
 - S3 operations: PutObject, GetObject (ranges, conditional), HeadObject, DeleteObject, DeleteObjects,
   ListObjectsV2, ListObjects, ListBuckets, HeadBucket, GetBucketLocation, presigned GET/HEAD/PUT, multipart
   uploads, aws-chunked uploads with CRC32, CRC32C, CRC64NVME, SHA-1 and SHA-256 checksums.
-- Not supported (501 or absent): CopyObject, versioning, ACLs, bucket policies, IAM, tagging, lifecycle,
+- Server-side copies: CopyObject and UploadPartCopy, also across nodes behind the gateway.
+- Operations: `/-/health`, `/-/ready`, Prometheus `/-/metrics` (with `metrics = true`), JSON logs
+  (`log_format = "json"`).
+- Not supported (501 or absent): versioning, ACLs, bucket policies, IAM, tagging, lifecycle,
   replication, erasure coding, web console, SigV2, virtual-hosted bucket URLs. Buckets are fixed in the config.
 - Authentication: AWS Signature V4 only. TLS 1.2 and 1.3 via rustls, reloaded on SIGHUP.
 - Measured (4-vCPU VM, December 2026): 6.6 MB idle memory, 27 MB peak; GET 4 KB 26,400 requests/s; PUT 4 KB

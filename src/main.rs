@@ -1,6 +1,8 @@
 //! tinys3: a small S3-compatible object store that fills one capped node before using the next.
 #![forbid(unsafe_code)]
 
+#[macro_use]
+mod log;
 mod auth;
 mod body;
 mod checksum;
@@ -12,6 +14,7 @@ mod gateway;
 #[cfg(test)]
 mod hardening;
 mod multipart;
+mod ops;
 mod s3;
 mod store;
 mod tls;
@@ -29,6 +32,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
+
+/// The client's address, attached to each request for the access log.
+#[derive(Clone, Copy)]
+pub struct Peer(pub std::net::IpAddr);
 
 /// A client has this long to send a request's headers.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -83,7 +90,7 @@ fn usage() -> ExitCode {
 }
 
 fn fail(msg: &str) -> ExitCode {
-    eprintln!("error: {msg}");
+    error!("{msg}");
     ExitCode::FAILURE
 }
 
@@ -92,6 +99,7 @@ fn serve(path: PathBuf) -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
+    log::use_json(config.log_json);
     let opts = store::Options {
         capacity: config.capacity,
         min_free: config.min_free,
@@ -109,7 +117,7 @@ fn serve(path: PathBuf) -> ExitCode {
     };
     let u = store.usage();
     let detail = format!("({} of {} bytes used)", u.used, u.capacity);
-    let app = Arc::new(s3::App { config, store: store.clone(), started_ms: util::now_ms() });
+    let app = Arc::new(s3::App { config, store: store.clone(), started_ms: util::now_ms(), stats: Default::default() });
     let code = rt.block_on(run(app, detail));
     drop(rt);
     if code == ExitCode::SUCCESS {
@@ -123,6 +131,7 @@ fn gateway(path: PathBuf) -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
+    log::use_json(config.log_json);
     let gw = match gateway::Gateway::new(config) {
         Ok(g) => Arc::new(g),
         Err(e) => return fail(&e),
@@ -154,6 +163,7 @@ fn runtime(blocking: usize) -> Result<tokio::runtime::Runtime, String> {
 trait Handler: Send + Sync + 'static {
     type Body: hyper::body::Body<Data = bytes::Bytes, Error = std::io::Error> + Send + 'static;
     fn config(&self) -> &config::Config;
+    fn stats(&self) -> &ops::Stats;
     fn call(self: Arc<Self>, req: Request<Incoming>) -> impl Future<Output = Response<Self::Body>> + Send;
 }
 
@@ -161,6 +171,9 @@ impl Handler for s3::App {
     type Body = body::Body;
     fn config(&self) -> &config::Config {
         &self.config
+    }
+    fn stats(&self) -> &ops::Stats {
+        &self.stats
     }
     fn call(self: Arc<Self>, req: Request<Incoming>) -> impl Future<Output = Response<body::Body>> + Send {
         s3::handle(self, req)
@@ -171,6 +184,9 @@ impl Handler for gateway::Gateway {
     type Body = gateway::GwBody;
     fn config(&self) -> &config::Config {
         &self.config
+    }
+    fn stats(&self) -> &ops::Stats {
+        &self.stats
     }
     fn call(self: Arc<Self>, req: Request<Incoming>) -> impl Future<Output = Response<gateway::GwBody>> + Send {
         gateway::handle(self, req)
@@ -188,7 +204,7 @@ async fn run<H: Handler>(app: Arc<H>, detail: String) -> ExitCode {
         Err(e) => return fail(&format!("can't listen on {}: {e}", config.listen)),
     };
     let scheme = if tls.is_some() { "https" } else { "http" };
-    eprintln!("tinys3 {} listening on {scheme}://{} {detail}", env!("CARGO_PKG_VERSION"), config.listen);
+    info!("tinys3 {} listening on {scheme}://{} {detail}", env!("CARGO_PKG_VERSION"), config.listen);
     if let Some(tls) = &tls {
         let tls = tls.clone();
         let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
@@ -212,13 +228,13 @@ async fn run<H: Handler>(app: Arc<H>, detail: String) -> ExitCode {
             _ = &mut shutdown => break,
             p = slots.clone().acquire_owned() => p.expect("the semaphore is never closed"),
         };
-        let (stream, _) = tokio::select! {
+        let (stream, peer) = tokio::select! {
             _ = &mut shutdown => break,
             r = listener.accept() => match r {
                 Ok(c) => c,
                 Err(e) => {
                     // Usually out of file descriptors; back off instead of spinning.
-                    eprintln!("warning: accept failed: {e}");
+                    warn!("accept failed: {e}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
@@ -230,35 +246,54 @@ async fn run<H: Handler>(app: Arc<H>, detail: String) -> ExitCode {
         let tls = tls.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let _open = Open::new(app.clone());
+            let peer = Peer(peer.ip().to_canonical());
             match tls {
-                None => serve_connection(app, stream, stop).await,
+                None => serve_connection(app, stream, stop, peer).await,
                 Some(tls) => {
                     // Failed and slow handshakes are dropped quietly: they are scanners or broken clients.
                     if let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.acceptor.accept(stream)).await {
-                        serve_connection(app, stream, stop).await;
+                        serve_connection(app, stream, stop, peer).await;
                     }
                 }
             }
         });
     }
-    eprintln!("shutting down; letting open requests finish");
+    info!("shutting down; letting open requests finish");
     drop(listener);
     let _ = stop_tx.send(true);
     let all = max_connections as u32;
     if tokio::time::timeout(DRAIN, slots.acquire_many(all)).await.is_err() {
-        eprintln!("warning: some requests were still running after {}s and were cut off", DRAIN.as_secs());
+        warn!("some requests were still running after {}s and were cut off", DRAIN.as_secs());
     }
     ExitCode::SUCCESS
 }
 
-async fn serve_connection<H: Handler, S>(app: Arc<H>, stream: S, mut stop: watch::Receiver<bool>)
+/// Counts a connection as open for as long as it lives.
+struct Open<H: Handler>(Arc<H>);
+
+impl<H: Handler> Open<H> {
+    fn new(app: Arc<H>) -> Self {
+        app.stats().connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Open(app)
+    }
+}
+
+impl<H: Handler> Drop for Open<H> {
+    fn drop(&mut self) {
+        self.0.stats().connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+async fn serve_connection<H: Handler, S>(app: Arc<H>, stream: S, mut stop: watch::Receiver<bool>, peer: Peer)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     if *stop.borrow() {
         return;
     }
-    let svc = service_fn(move |req: Request<Incoming>| {
+    let svc = service_fn(move |mut req: Request<Incoming>| {
+        req.extensions_mut().insert(peer);
         let app = app.clone();
         let has_body = !hyper::body::Body::is_end_stream(req.body());
         async move {
@@ -416,12 +451,15 @@ mod connection {
     use super::*;
 
     /// Refuses every request at once, without reading its body, as a node does when it has no room.
-    struct Refuser(config::Config);
+    struct Refuser(config::Config, ops::Stats);
 
     impl Handler for Refuser {
         type Body = body::Body;
         fn config(&self) -> &config::Config {
             &self.0
+        }
+        fn stats(&self) -> &ops::Stats {
+            &self.1
         }
         async fn call(self: Arc<Self>, req: Request<Incoming>) -> Response<body::Body> {
             let status = if req.uri().path() == "/fail" { hyper::StatusCode::INSUFFICIENT_STORAGE } else { hyper::StatusCode::OK };
@@ -441,11 +479,11 @@ mod connection {
              [[keys]]\naccess_key = \"TESTACCESSKEY0001\"\nsecret_key = \"testsecretkey-0123456789abcdefghijklmn\"\nread_write = [\"tare\"]\n",
         )
         .unwrap();
-        let app = Arc::new(Refuser(cfg));
+        let app = Arc::new(Refuser(cfg, Default::default()));
         for (path, body, closes) in [("/fail", 1_000_000, true), ("/fail", 0, false), ("/ok", 1_000_000, false)] {
             let (mut client, server) = tokio::io::duplex(1 << 16);
             let (_stop_tx, stop_rx) = watch::channel(false);
-            tokio::spawn(serve_connection(app.clone(), server, stop_rx));
+            tokio::spawn(serve_connection(app.clone(), server, stop_rx, Peer(std::net::Ipv4Addr::LOCALHOST.into())));
             let head = format!("PUT {path} HTTP/1.1\r\nhost: a\r\ncontent-length: {body}\r\n\r\n");
             client.write_all(head.as_bytes()).await.unwrap();
             if body > 0 {

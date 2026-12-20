@@ -217,7 +217,7 @@ impl Shared {
         if let Err(e) = fs::remove_file(path)
             && e.kind() != io::ErrorKind::NotFound
         {
-            eprintln!("warning: couldn't remove {}: {e}", path.display());
+            warn!("couldn't remove {}: {e}", path.display());
         }
     }
 }
@@ -238,12 +238,23 @@ pub struct Usage {
     pub capacity: u64,
 }
 
+/// A failed disk operation. A full disk (or quota) answers 507 like a full node, so clients see why and retry
+/// elsewhere, instead of a generic 500.
 pub(crate) fn io_err(context: &str) -> impl FnOnce(io::Error) -> S3Error + '_ {
-    move |e| internal(context, e)
+    move |e| match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            warn!("the disk is full while {context}: {e}");
+            S3Error::storage_full()
+        }
+        _ => internal(context, e),
+    }
 }
 
 pub(crate) fn db_err<E: Into<redb::Error>>(context: &str) -> impl FnOnce(E) -> S3Error + '_ {
-    move |e| internal(context, e.into())
+    move |e| match e.into() {
+        redb::Error::Io(io) => io_err(context)(io),
+        e => internal(context, e),
+    }
 }
 
 pub(crate) fn mkdir_private(path: &Path) -> io::Result<()> {
@@ -293,7 +304,7 @@ impl Store {
         let mut writer = Writer::new(shared.clone(), o.max_uploads).map_err(|e| format!("can't read the index: {}", e.message))?;
         let expired = writer.run_one(|w, s| crate::multipart::expire(w, s, crate::util::now_ms() - o.upload_expiry_ms)).map_err(|e| e.message)?;
         if expired > 0 {
-            eprintln!("info: removed {expired} expired multipart upload(s)");
+            info!("removed {expired} expired multipart upload(s)");
         }
         let (tx, rx) = mpsc::channel();
         let handle =
@@ -317,11 +328,11 @@ impl Store {
         if let Some(h) = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take()
             && h.join().is_err()
         {
-            eprintln!("warning: the index writer stopped abnormally");
+            warn!("the index writer stopped abnormally");
             return;
         }
         if let Err(e) = fs::write(self.shared.root.join(CLEAN_MARKER), b"") {
-            eprintln!("warning: couldn't record a clean shutdown: {e}");
+            warn!("couldn't record a clean shutdown: {e}");
         }
     }
 
@@ -466,6 +477,28 @@ impl Store {
             Ok(free) => room.min(free.saturating_sub(self.min_free)),
             Err(_) => 0,
         }
+    }
+
+    /// Free space on the data folder's disk.
+    pub fn disk_free_now(&self) -> io::Result<u64> {
+        disk_free(&self.shared.root)
+    }
+
+    /// Whether this node can serve requests: the index answers, the index writer is running and the disk can be
+    /// read. Used by `/-/ready`.
+    pub async fn check(self: &Arc<Self>) -> Result<(), String> {
+        if self.writer.lock().map_err(|_| "the index writer failed")?.as_ref().is_none_or(|w| w.is_finished()) {
+            return Err("the index writer stopped".into());
+        }
+        let shared = self.shared.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let r = shared.db.begin_read().map_err(|e| format!("the index can't be read: {e}"))?;
+            r.open_table(STATS).map_err(|e| format!("the index can't be read: {e}"))?;
+            disk_free(&shared.root).map_err(|e| format!("the data folder can't be checked: {e}"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("check task: {e}"))?
     }
 
     /// Lists keys in `bucket` in byte order, starting after `after`, keeping those with `prefix`, grouping by
@@ -808,7 +841,7 @@ fn delete(w: &WriteTransaction, b: &mut Batch, keys: &[Vec<u8>], if_mtime: Optio
 
 /// After a crash: removes object and part files the index doesn't know, and reports entries whose file is missing.
 fn remove_orphans(shared: &Shared) -> Result<(), String> {
-    eprintln!("info: the last shutdown wasn't clean; checking data files against the index");
+    info!("the last shutdown wasn't clean; checking data files against the index");
     // Sorted lists take 16 bytes per file, about a third of a hash set's cost, which matters on big nodes.
     let (mut objects, mut parts) = (Vec::new(), Vec::new());
     {
@@ -842,9 +875,9 @@ fn remove_orphans(shared: &Shared) -> Result<(), String> {
         })?;
         missing += seen.iter().filter(|s| !**s).count();
     }
-    eprintln!("info: removed {removed} orphan file(s); {missing} indexed file(s) are missing");
+    info!("removed {removed} orphan file(s); {missing} indexed file(s) are missing");
     if missing > 0 {
-        eprintln!("warning: {missing} indexed object(s) or part(s) are missing their data file; reads of them will fail");
+        warn!("{missing} indexed object(s) or part(s) are missing their data file; reads of them will fail");
     }
     Ok(())
 }
@@ -1017,7 +1050,7 @@ fn rebuild_into(root: &Path, index: &Path) -> Result<(u64, u64), String> {
             let (Some(bucket), Some(key)) = (r.str(), r.str()) else { return Ok(None) };
             let Some(meta) = Meta::decode(r.0) else { return Ok(None) };
             let name_ok = path.file_name().and_then(|n| n.to_str()) == Some(hex(&meta.id).as_str());
-            Ok((name_ok && meta.size + flen + 8 == len).then_some((bucket, key, meta)))
+            Ok((name_ok && meta.size.checked_add(flen + 8) == Some(len)).then_some((bucket, key, meta)))
         };
         let Some((bucket, key, meta)) = read().map_err(|e| format!("{}: {e}", path.display()))? else {
             skipped += 1;
@@ -1036,7 +1069,7 @@ fn rebuild_into(root: &Path, index: &Path) -> Result<(u64, u64), String> {
         }
         t.insert(k.as_slice(), meta.encode().as_slice()).map_err(|e| e.to_string())?;
         drop(t);
-        used += meta.size;
+        used = used.saturating_add(meta.size);
         count += 1;
         pending += 1;
         // Commit in batches so a big rebuild doesn't hold every change in memory.
@@ -1054,7 +1087,7 @@ fn rebuild_into(root: &Path, index: &Path) -> Result<(u64, u64), String> {
     }
     w.commit().map_err(|e| e.to_string())?;
     if skipped > 0 {
-        eprintln!("warning: skipped {skipped} file(s) without a readable footer");
+        warn!("skipped {skipped} file(s) without a readable footer");
     }
     Ok((count, used))
 }
