@@ -3,7 +3,7 @@
 > tinys3 is a lightweight, self-hosted, S3-compatible object storage server written in Rust: one 4.3 MB
 > binary that runs as a storage node or as a gateway. Each node stores objects on its own disk up to a fixed
 > capacity; the gateway serves several nodes as one S3 endpoint and fills them in order, using freed space on
-> earlier nodes again at once. Licence: MIT OR Apache-2.0. Version 0.1.0 is on crates.io. Status: feature-complete
+> earlier nodes again at once. Licence: MIT OR Apache-2.0. Published on crates.io. Status: feature-complete
 > and tested, not yet proven in production.
 
 Key facts:

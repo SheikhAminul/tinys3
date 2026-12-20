@@ -5,6 +5,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-20
+
 ### Changed
 
 - README: installation from crates.io with `cargo install tinys3 --locked`, a step-by-step quick start,
@@ -40,5 +42,6 @@ First release.
 - A delete through the gateway could leave an old copy on a node that was down; deletes now wait until every
   node answers.
 
-[Unreleased]: https://github.com/SheikhAminul/tinys3/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/SheikhAminul/tinys3/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/SheikhAminul/tinys3/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/SheikhAminul/tinys3/commits/v0.1.0

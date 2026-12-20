@@ -1,6 +1,6 @@
 [package]
 name = "tinys3"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.90"
 description = "Lightweight self-hosted S3-compatible object storage server in one small binary; a gateway fills capped nodes in order"

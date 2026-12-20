@@ -417,7 +417,7 @@ Done:
 - [x] Gateway that fills nodes in order, over HTTP or HTTPS to the nodes
 - [x] Dependency audit, randomized tests, 12-minute soak tests of node and gateway with crashes
 - [x] Measurements of size, memory, CPU and throughput
-- [x] Version 0.1.0 on crates.io
+- [x] Published on crates.io
 
 Next:
 
