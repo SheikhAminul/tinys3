@@ -5,9 +5,10 @@ server to get an S3 API on that server's disk with a fixed capacity, and put the
 use several servers as one endpoint that fills them in order: the first until its cap, then the next. Deleted
 space on an earlier server is used again straight away.
 
+[![crates.io](https://img.shields.io/crates/v/tinys3.svg)](https://crates.io/crates/tinys3)
 [![CI](https://github.com/SheikhAminul/tinys3/actions/workflows/ci.yml/badge.svg)](https://github.com/SheikhAminul/tinys3/actions/workflows/ci.yml)
-![Licence: MIT or Apache-2.0](https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue)
-![Rust 1.90+](https://img.shields.io/badge/rust-1.90%2B-orange)
+[![Licence: MIT or Apache-2.0](https://img.shields.io/crates/l/tinys3.svg)](#licence)
+[![Minimum Rust version](https://img.shields.io/crates/msrv/tinys3.svg)](https://www.rust-lang.org/tools/install)
 
 > **Status: feature-complete and tested; not yet proven in production.** The node, gateway, multipart uploads
 > and TLS pass the test suites, randomized tests and 12-minute soak tests with crashes. Try it on your own
@@ -47,38 +48,85 @@ tinys3's figures are from [Measured performance](#measured-performance). The oth
 [independent benchmark](https://gist.github.com/komsit37/7029089c05b741931dd21ac49687dd4b) (March 2026), on
 a different machine, so compare them only roughly.
 
+## Installation
+
+tinys3 is a command-line program published on [crates.io](https://crates.io/crates/tinys3). It needs Rust
+1.90 or newer ([install Rust with rustup](https://www.rust-lang.org/tools/install)) and runs on Linux.
+
+```sh
+cargo install tinys3 --locked
+tinys3 --version
+```
+
+`--locked` builds with the exact dependency versions that were tested. The program lands in
+`~/.cargo/bin/tinys3`; copy it to `/usr/local/bin` for a system service. Run the same command again to update,
+and `cargo uninstall tinys3` to remove it.
+
+Other ways to get it:
+
+- **From source:** `git clone https://github.com/SheikhAminul/tinys3 && cd tinys3 && cargo build --release`,
+  which gives `target/release/tinys3`.
+- **Container:** build the image from the [Dockerfile](Dockerfile); see [Running in production](#running-in-production).
+- **Post-quantum TLS:** `cargo install tinys3 --locked --features post-quantum` uses aws-lc for the
+  X25519MLKEM768 key exchange. It needs a C compiler and adds about 2 MB.
+
+There are no prebuilt binaries yet.
+
 ## Quick start
 
-Install with Cargo (Rust 1.90 or newer), or build from a clone with `cargo build --release`:
+Run one node on your machine and talk to it with the AWS CLI.
 
-```sh
-cargo install --locked --git https://github.com/SheikhAminul/tinys3
-```
+1. Make a secret key:
 
-Then write a config from [tinys3.example.toml](tinys3.example.toml) and start a node:
+   ```sh
+   head -c 32 /dev/urandom | base64
+   ```
 
-```sh
-cp tinys3.example.toml tinys3.toml   # set capacity, buckets and keys
-chmod 600 tinys3.toml                   # required: the file holds secrets
-tinys3 serve --config tinys3.toml
-```
+2. Write `tinys3.toml`, pasting the secret in place of the placeholder:
 
-For several nodes behind one endpoint, run a gateway too (see [Gateway](#gateway)):
+   ```toml
+   listen = "127.0.0.1:9000"
+   data_dir = "./data"
+   capacity = "10GB"
+   buckets = ["my-bucket"]
 
-```sh
-tinys3 gateway --config gateway.toml
-```
+   [[keys]]
+   access_key = "MYACCESSKEY00001"
+   secret_key = "paste-the-secret-from-step-1-here"
+   read_write = ["my-bucket"]
+   ```
 
-Any S3 client works with path-style addressing:
+   Every setting is explained in [tinys3.example.toml](tinys3.example.toml).
 
-```sh
-aws --endpoint-url http://127.0.0.1:9000 s3 cp photo.jpg s3://my-bucket/photos/photo.jpg
-```
+3. Make the file private (tinys3 refuses to start otherwise, because it holds secrets) and start the node:
+
+   ```sh
+   chmod 600 tinys3.toml
+   tinys3 serve --config tinys3.toml
+   ```
+
+4. In another terminal, upload and list a file:
+
+   ```sh
+   export AWS_ACCESS_KEY_ID=MYACCESSKEY00001 AWS_SECRET_ACCESS_KEY=<the secret> AWS_DEFAULT_REGION=us-east-1
+   aws --endpoint-url http://127.0.0.1:9000 s3 cp photo.jpg s3://my-bucket/photos/photo.jpg
+   aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://my-bucket/photos/
+   ```
+
+Any S3 client works with path-style addressing and any region name:
 
 ```js
 // AWS SDK for JavaScript v3
 new S3Client({ endpoint: "http://127.0.0.1:9000", region: "us-east-1", forcePathStyle: true, credentials });
 ```
+
+```python
+# boto3
+boto3.client("s3", endpoint_url="http://127.0.0.1:9000", config=Config(s3={"addressing_style": "path"}))
+```
+
+For several servers behind one endpoint, run a node on each and a gateway in front:
+`tinys3 gateway --config gateway.toml` (see [Gateway](#gateway) and [gateway.example.toml](gateway.example.toml)).
 
 Other commands:
 
@@ -176,21 +224,56 @@ examples list every setting: [tinys3.example.toml](tinys3.example.toml) for a no
 
 ## Running in production
 
-- **systemd:** hardened units for a node and a gateway are in [contrib/systemd](contrib/systemd), with
-  install steps at the top of each file. They run as a dedicated user that can write only the data folder.
-- **Docker:** the [Dockerfile](Dockerfile) builds a 49 MB image on distroless, running as uid 65532:
+### As a systemd service
 
-  ```sh
-  docker build -t tinys3 .
-  sudo chown 65532:65532 tinys3.toml data && chmod 600 tinys3.toml   # data_dir = "/data" in the config
-  docker run -d -p 9000:9000 -v "$PWD/tinys3.toml:/etc/tinys3/tinys3.toml:ro" -v "$PWD/data:/data" tinys3
-  ```
+Hardened units for a node and a gateway are in [contrib/systemd](contrib/systemd). They run tinys3 as a
+dedicated user that can write only its data folder. For a node:
+
+```sh
+sudo install -m 0755 ~/.cargo/bin/tinys3 /usr/local/bin/tinys3
+sudo useradd --system --home-dir /var/lib/tinys3 --shell /usr/sbin/nologin tinys3
+sudo install -d -m 0750 -o root -g tinys3 /etc/tinys3
+sudo install -m 0600 -o tinys3 -g tinys3 tinys3.toml /etc/tinys3/tinys3.toml   # data_dir = "/var/lib/tinys3"
+sudo cp contrib/systemd/tinys3.service /etc/systemd/system/
+sudo systemctl enable --now tinys3
+journalctl -u tinys3 -f                                                          # logs
+```
+
+The gateway is the same with `gateway.toml` and `tinys3-gateway.service`.
+
+### HTTPS
+
+Add a `[tls]` table after the plain settings in the config, with a PEM certificate chain (leaf first) and its
+private key. The key must be mode 0600 and owned by the service user.
+
+```toml
+[tls]
+cert = "/etc/tinys3/cert.pem"
+key = "/etc/tinys3/key.pem"
+```
+
+tinys3 serves TLS 1.2 and 1.3 only. After renewing the certificate (for example from a certbot deploy hook),
+run `sudo systemctl reload tinys3`: it loads the new files without dropping connections, and keeps the old
+certificate if the new files are bad. Without `[tls]`, put a TLS proxy in front or use a private network.
+
+### In a container
+
+The [Dockerfile](Dockerfile) builds a 49 MB image on distroless that runs as uid 65532. There is no published
+image yet, so build it yourself:
+
+```sh
+docker build -t tinys3 https://github.com/SheikhAminul/tinys3.git
+sudo chown 65532:65532 tinys3.toml data && chmod 600 tinys3.toml   # data_dir = "/data" in the config
+docker run -d -p 9000:9000 -v "$PWD/tinys3.toml:/etc/tinys3/tinys3.toml:ro" -v "$PWD/data:/data" tinys3
+```
+
+### Before you rely on it
 
 - **One copy per object:** tinys3 doesn't replicate. Protect each node's disk with RAID or back up its data
   folder; `tinys3 rebuild-index` recreates the index from the object files alone.
 - **Clocks:** keep server clocks in sync (NTP). Requests more than 15 minutes off are refused, and the gateway
   uses modification times to pick the newest copy.
-- **Network:** serve HTTPS with `[tls]` or a proxy, and keep nodes reachable only by the gateway.
+- **Network:** keep nodes reachable only by the gateway, or give them HTTPS too.
 
 ## Security
 
@@ -334,12 +417,13 @@ Done:
 - [x] Gateway that fills nodes in order, over HTTP or HTTPS to the nodes
 - [x] Dependency audit, randomized tests, 12-minute soak tests of node and gateway with crashes
 - [x] Measurements of size, memory, CPU and throughput
+- [x] Version 0.1.0 on crates.io
 
 Next:
 
 - [ ] A trial on real servers and disks
 - [ ] CopyObject
-- [ ] Release binaries and packaging
+- [ ] Prebuilt binaries and a published container image
 
 ## Contributing and security
 

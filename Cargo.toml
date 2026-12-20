@@ -7,6 +7,9 @@ description = "Lightweight self-hosted S3-compatible object storage server in on
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/SheikhAminul/tinys3"
+homepage = "https://github.com/SheikhAminul/tinys3"
+# A binary crate has no API docs on docs.rs, so point to the README.
+documentation = "https://github.com/SheikhAminul/tinys3#readme"
 keywords = ["s3", "object-storage", "s3-compatible", "self-hosted", "storage-server"]
 categories = ["web-programming::http-server", "filesystem", "command-line-utilities"]
 # Test suites, container and agent files stay in the repository; the crate needs the source and docs.

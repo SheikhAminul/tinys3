@@ -1,7 +1,7 @@
 # tinys3 gateway in front of storage nodes.
 # Install:
 #   sudo useradd --system --home-dir /var/lib/tinys3 --shell /usr/sbin/nologin tinys3
-#   sudo install -m 0755 tinys3 /usr/local/bin/tinys3
+#   cargo install tinys3 --locked && sudo install -m 0755 ~/.cargo/bin/tinys3 /usr/local/bin/tinys3
 #   sudo install -d -m 0750 -o root -g tinys3 /etc/tinys3
 #   sudo install -m 0600 -o tinys3 -g tinys3 gateway.toml /etc/tinys3/gateway.toml
 #   sudo cp tinys3-gateway.service /etc/systemd/system/ && sudo systemctl enable --now tinys3-gateway

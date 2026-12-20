@@ -3,8 +3,8 @@
 > tinys3 is a lightweight, self-hosted, S3-compatible object storage server written in Rust: one 4.3 MB
 > binary that runs as a storage node or as a gateway. Each node stores objects on its own disk up to a fixed
 > capacity; the gateway serves several nodes as one S3 endpoint and fills them in order, using freed space on
-> earlier nodes again at once. Licence: MIT OR Apache-2.0. Status: feature-complete and tested, not yet proven
-> in production.
+> earlier nodes again at once. Licence: MIT OR Apache-2.0. Version 0.1.0 is on crates.io. Status: feature-complete
+> and tested, not yet proven in production.
 
 Key facts:
 
@@ -18,8 +18,9 @@ Key facts:
   5,100 requests/s at 16 connections; GET 10 MB 3.4 GiB/s.
 - One copy per object; protect disks with RAID or backups. `tinys3 rebuild-index` rebuilds the index from
   the object files.
-- Install: `cargo install --locked --git https://github.com/SheikhAminul/tinys3`, then
+- Install from crates.io: `cargo install tinys3 --locked` (Rust 1.90+), then
   `tinys3 serve --config tinys3.toml` or `tinys3 gateway --config gateway.toml`.
+- Links: crates.io https://crates.io/crates/tinys3, source https://github.com/SheikhAminul/tinys3
 - Clients: any S3 client using SigV4 and path-style URLs; tested with the AWS CLI, boto3, the AWS SDK for
   JavaScript v3 and aws4fetch.
 

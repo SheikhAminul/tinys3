@@ -5,7 +5,15 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-First release, planned as 0.1.0.
+### Changed
+
+- README: installation from crates.io with `cargo install tinys3 --locked`, a step-by-step quick start,
+  and setup as a systemd service, with HTTPS and in a container.
+- crates.io page links to the README for documentation.
+
+## [0.1.0] - 2026-12-20
+
+First release.
 
 ### Added
 
@@ -31,3 +39,6 @@ First release, planned as 0.1.0.
 - The gateway times out a node that doesn't answer after a streamed upload.
 - A delete through the gateway could leave an old copy on a node that was down; deletes now wait until every
   node answers.
+
+[Unreleased]: https://github.com/SheikhAminul/tinys3/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/SheikhAminul/tinys3/commits/v0.1.0
