@@ -45,10 +45,14 @@ print("while full:", codes)
 assert set(codes) <= {"200", "507 InsufficientStorage"}, codes
 assert "507 InsufficientStorage" in codes, codes
 # Now no free space at all, and index-only changes (deletes need new index pages).
-with open(os.path.join(FS, "ballast2"), "wb") as f:
-    try:
-        while True: f.write(b"\0" * 4096); f.flush()
-    except OSError: pass
+# Creating the file can already fail when the disk is that full; either way the disk ends up full.
+try:
+    with open(os.path.join(FS, "ballast2"), "wb") as f:
+        while True:
+            f.write(b"\0" * 4096)
+            f.flush()
+except OSError:
+    pass
 dcodes = {}
 deleted = []
 for k in list(ok_keys[:40]):
@@ -60,7 +64,8 @@ for k in list(ok_keys[:40]):
 for k in deleted: ok_keys.remove(k)
 print("deletes on a full disk:", dcodes)
 assert set(dcodes) <= {"204", "507 InsufficientStorage"}, dcodes
-os.remove(os.path.join(FS, "ballast2"))
+if os.path.exists(os.path.join(FS, "ballast2")):
+    os.remove(os.path.join(FS, "ballast2"))
 # The deletes that failed must not have deleted anything.
 os.remove(os.path.join(FS, "ballast"))
 time.sleep(0.2)
